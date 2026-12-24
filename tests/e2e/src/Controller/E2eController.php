@@ -96,7 +96,10 @@ final class E2eController
         $started = microtime(true);
         \Pam\Async\delay(0.05);
 
-        return new JsonResponse(['waited' => microtime(true) - $started >= 0.05]);
+        // microtime() is the wall clock, not the loop's timer clock: a 50 ms
+        // wait has read as 49.x ms on CI. Anything near 50 ms still proves the
+        // Fiber was suspended rather than the wait skipped.
+        return new JsonResponse(['waited' => microtime(true) - $started >= 0.04]);
     }
 
     #[Route('/boom')]
