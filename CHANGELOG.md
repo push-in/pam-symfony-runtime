@@ -33,3 +33,8 @@ All notable changes to pam-symfony-runtime will be documented here.
   a route with different bytes or a binary that is set cannot run, keeps the
   raw CSV in `benchmarks/results/`, prints each round's ratios, and stops its
   servers on Ctrl-C or `SIGTERM`.
+  Before timing, it reads the PHP settings of a live worker of each runtime
+  (a `/settings` route that is not timed), records them with the run and
+  stops if the OPcache or JIT settings differ.
+  FrankenPHP runs with Caddy's file server off and every request sent to
+  `index.php`, as FrankenPHP's performance guide recommends.

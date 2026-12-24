@@ -16,6 +16,11 @@
 #
 # Rounds go runtime after runtime (A B C, A B C, ...) so that a slow moment of
 # the machine does not land on one runtime only; the tables show the median.
+#
+# Before timing, the script reads the PHP settings of a live worker of each
+# runtime (the app's /settings route: OPcache, JIT, timestamp checks, PHP
+# version), writes them to the .env file and stops if the OPcache and JIT
+# settings differ between runtimes.
 set -euo pipefail
 
 bench=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -140,7 +145,7 @@ done
 
 # symfony/skeleton in production mode, with pam-symfony-runtime installed the
 # way Composer installs it from Packagist and the benchmark's controller on top
-mkdir -p "$work/pam-symfony-runtime" "$work/run" "$work/bodies" "$RESULTS"
+mkdir -p "$work/pam-symfony-runtime" "$work/run" "$work/bodies" "$work/settings" "$RESULTS"
 tar -C "$package" --exclude=./vendor --exclude=./.git --exclude=./composer.lock --exclude=./benchmarks/results \
     --exclude=./.phpstan-cache --exclude=./.phpunit.cache --exclude=./.pam-runtime -cf - . | tar -C "$work/pam-symfony-runtime" -xf -
 composer create-project --no-interaction --no-progress --quiet symfony/skeleton "$work/app" "$SKELETON"
@@ -179,6 +184,27 @@ echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes" > "$csv"
     echo "symfony: http-kernel $(cd "$work/app" && composer show symfony/http-kernel | sed -n 's/^versions : \* //p'), runtime $(cd "$work/app" && composer show symfony/runtime | sed -n 's/^versions : \* //p')"
 } | tee "$RESULTS/$stamp.env"
 
+# what a live worker of the runtime runs with; the OPcache and JIT part must be
+# the same for every runtime, or the numbers compare different PHP setups
+record_settings() {
+    local file="$work/settings/$1.json"
+    curl -fs -o "$file" "http://127.0.0.1:$PORT/settings" || {
+        echo "run.sh: $1 did not answer /settings" >&2
+        exit 1
+    }
+    echo "settings $1: $(cat "$file")" >> "$RESULTS/$stamp.env"
+    python3 - "$work/settings/${runtimes[0]}.json" "$file" <<'PY' || exit 1
+import json, sys
+keys = ["opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size"]
+a, b = (json.load(open(f)) for f in sys.argv[1:3])
+if not b["opcache"] or not b["jit_on"]:
+    sys.exit(f"run.sh: {sys.argv[2]}: OPcache or the JIT is off: {b}")
+diff = {k: (a[k], b[k]) for k in keys if a[k] != b[k]}
+if diff:
+    sys.exit(f"run.sh: PHP settings differ from the first runtime's (first, this one): {diff}")
+PY
+}
+
 # wrk's --latency figure, in milliseconds
 to_ms() {
     awk -v v="$1" 'BEGIN {
@@ -200,6 +226,7 @@ for round in $(seq 1 "$ROUNDS"); do
         [ "$mode" = "$expected" ] || { echo "run.sh: $runtime serves in mode '$mode', expected '$expected'" >&2; exit 1; }
         pids=("$server")
         [ "$runtime" != fpm ] || pids+=("$(cat "$work/run/fpm.pid")")
+        [ "$round" != 1 ] || record_settings "$runtime"
 
         for route in "${routes[@]}"; do
             url="http://127.0.0.1:$PORT$route"
@@ -263,4 +290,16 @@ if pairs:
             ratios = [rps[(n, a, route)] / rps[(n, b, route)] for n in rounds if (n, a, route) in rps and (n, b, route) in rps]
             if ratios:
                 print(f"| `{route}` | {a} ÷ {b} | {', '.join(f'{x:.2f}×' for x in ratios)} | {statistics.median(ratios):.2f}× |")
+PY
+
+echo
+echo "PHP settings read from a live worker of each runtime"
+python3 - "$work/settings" "${runtimes[@]}" <<'PY'
+import json, os, sys
+keys = ["php", "sapi", "opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size", "extensions"]
+data = {r: json.load(open(os.path.join(sys.argv[1], r + ".json"))) for r in sys.argv[2:]}
+print("| Setting | " + " | ".join(data) + " |")
+print("|---|" + "---|" * len(data))
+for k in keys:
+    print(f"| `{k}` | " + " | ".join(str(d[k]).lower() if isinstance(d[k], bool) else str(d[k]) for d in data.values()) + " |")
 PY

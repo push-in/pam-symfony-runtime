@@ -19,6 +19,7 @@ The PHP-FPM build carries only 20 extensions. PAM's PHP loads 56 (`intl`, `gd`, 
 - The server runs on CPUs `0-3` and wrk on `4-5` (`taskset`), so they never share a core.
 - Each route gets 5 s of warm-up, then `wrk -t2 -c64 -d20s --latency`.
 - Before timing a route, the script checks that it answers `200` with `application/json`, and the same bytes as the first runtime. A misrouted server answers fast too.
+- Before timing, the script reads the PHP settings of a live worker of each runtime from the app's `/settings` route, which is never timed (PHP version, SAPI, OPcache, JIT mode and buffer, timestamp checks, `memory_limit`, `realpath_cache_size`, number of extensions). It writes them to the run's `.env` file, prints them as a table and stops if the OPcache and JIT settings of a runtime differ from the first one's.
 - Memory is the PSS (proportional set size) of every process the server runs, read right after each route. Pages that workers share are counted once.
 - Rounds alternate the runtimes (A B C, A B C, ...) so that a busy moment of the machine does not land on one of them only. The first table shows the median of the rounds (`ROUNDS`, 3 by default); the second, each round's ratio of requests per second between two runtimes.
 
@@ -33,38 +34,57 @@ A runtime whose binary is not set is skipped, with a line saying so; a binary th
 
 ## Results
 
-Run of 24 December 2026 ([raw CSV](results/20261224T144008Z.csv), [machine details](results/20261224T144008Z.env)): pam 2.2.43, FrankenPHP 1.14.2 (its static build, PHP 8.6.1, Caddy 2.11.9), PHP-FPM 8.5.14, nginx 1.30.9, Symfony 8.2 (`http-kernel` 8.2.2, `runtime` 8.2.1), 4 workers, 5 rounds (`ROUNDS=5`). The machine is an Intel Core i7-1255U laptop chip (12 threads, Linux 7.0) that was running other jobs: its load average was 23 at the start. Treat the figures as ratios on one machine, not as absolute numbers.
+Run of 24 December 2026 ([raw CSV](results/20261224T170837Z.csv), [machine details and settings](results/20261224T170837Z.env)): pam 2.2.43, FrankenPHP 1.14.2 (its static build, PHP 8.6.1, Caddy 2.11.9), PHP-FPM 8.5.14, nginx 1.30.9, Symfony 8.2 (`http-kernel` 8.2.2, `runtime` 8.2.1), 4 workers, 5 rounds (`ROUNDS=5`). The machine is an Intel Core i7-1255U laptop chip (12 threads, Linux 7.0) that was running other jobs: its load average was 16 at the start. Treat the figures as ratios on one machine, not as absolute numbers.
 
 | Route | Runtime | req/s (median) | req/s (min–max) | p50 ms | p99 ms | memory MiB (PSS) | processes | errors |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `/` | pam | 22,639 | 17,640–24,068 | 2.35 | 9.41 | 61.2 | 6 | none |
-| `/users/42?fields=name,email` | pam | 18,806 | 14,039–19,593 | 2.75 | 11.28 | 62.3 | 6 | none |
-| `/posts?page=3` | pam | 13,372 | 11,576–13,605 | 4.06 | 13.94 | 62.7 | 6 | none |
-| `/` | frankenphp | 9,351 | 7,947–9,972 | 6.42 | 20.60 | 142.3 | 1 | none |
-| `/users/42?fields=name,email` | frankenphp | 9,350 | 9,312–10,973 | 6.28 | 19.42 | 143.9 | 1 | none |
-| `/posts?page=3` | frankenphp | 7,176 | 6,574–7,867 | 8.28 | 22.65 | 143.9 | 1 | none |
-| `/` | fpm | 2,800 | 2,599–2,914 | 20.83 | 40.42 | 27.1 | 8 | none |
-| `/users/42?fields=name,email` | fpm | 2,495 | 2,181–2,674 | 23.53 | 44.40 | 27.4 | 8 | none |
-| `/posts?page=3` | fpm | 2,132 | 1,776–2,597 | 28.52 | 48.71 | 27.5 | 8 | none |
+| `/` | pam | 18,939 | 18,191–19,356 | 3.15 | 12.67 | 61.6 | 6 | none |
+| `/users/42?fields=name,email` | pam | 14,749 | 11,836–16,901 | 3.73 | 12.76 | 62.9 | 6 | none |
+| `/posts?page=3` | pam | 11,024 | 10,380–11,369 | 4.63 | 17.55 | 63.1 | 6 | none |
+| `/` | frankenphp | 9,859 | 7,601–10,117 | 5.95 | 21.73 | 143.6 | 1 | none |
+| `/users/42?fields=name,email` | frankenphp | 8,250 | 5,833–9,678 | 7.08 | 23.35 | 143.9 | 1 | none |
+| `/posts?page=3` | frankenphp | 5,239 | 4,196–6,871 | 11.22 | 30.10 | 144.7 | 1 | none |
+| `/` | fpm | 2,084 | 1,403–2,357 | 28.93 | 51.03 | 27.0 | 8 | none |
+| `/users/42?fields=name,email` | fpm | 2,106 | 1,874–2,217 | 28.26 | 50.79 | 27.3 | 8 | none |
+| `/posts?page=3` | fpm | 1,798 | 1,607–1,962 | 33.08 | 62.81 | 27.4 | 8 | none |
 
 Requests per second of one runtime over another, in the same round:
 
 | Route | Ratio of req/s | per round | median |
 |---|---|---|---:|
-| `/` | pam ÷ frankenphp | 2.19×, 2.22×, 2.35×, 2.91×, 2.55× | 2.35× |
-| `/` | pam ÷ fpm | 7.80×, 6.79×, 7.98×, 9.18×, 8.19× | 7.98× |
-| `/` | frankenphp ÷ fpm | 3.56×, 3.06×, 3.39×, 3.16×, 3.21× | 3.21× |
-| `/users/42?fields=name,email` | pam ÷ frankenphp | 1.87×, 1.51×, 1.71×, 2.07×, 2.10× | 1.87× |
-| `/users/42?fields=name,email` | pam ÷ fpm | 6.72×, 6.30×, 7.54×, 8.88×, 7.60× | 7.54× |
-| `/users/42?fields=name,email` | frankenphp ÷ fpm | 3.59×, 4.18×, 4.40×, 4.28×, 3.62× | 4.18× |
-| `/posts?page=3` | pam ÷ frankenphp | 1.91×, 1.62×, 1.86×, 1.85×, 1.73× | 1.85× |
-| `/posts?page=3` | pam ÷ fpm | 7.06×, 5.60×, 6.27×, 5.86×, 5.24× | 5.86× |
-| `/posts?page=3` | frankenphp ÷ fpm | 3.70×, 3.45×, 3.37×, 3.17×, 3.03× | 3.37× |
+| `/` | pam ÷ frankenphp | 1.99×, 2.44×, 1.84×, 1.93×, 1.87× | 1.93× |
+| `/` | pam ÷ fpm | 10.05×, 13.23×, 7.72×, 9.14×, 8.53× | 9.14× |
+| `/` | frankenphp ÷ fpm | 5.04×, 5.42×, 4.18×, 4.73×, 4.56× | 4.73× |
+| `/users/42?fields=name,email` | pam ÷ frankenphp | 1.51×, 2.53×, 1.72×, 1.98×, 1.75× | 1.75× |
+| `/users/42?fields=name,email` | pam ÷ fpm | 5.34×, 7.87×, 6.92×, 7.75×, 8.58× | 7.75× |
+| `/users/42?fields=name,email` | frankenphp ÷ fpm | 3.55×, 3.11×, 4.03×, 3.92×, 4.92× | 3.92× |
+| `/posts?page=3` | pam ÷ frankenphp | 2.18×, 2.48×, 1.60×, 2.10×, 1.65× | 2.10× |
+| `/posts?page=3` | pam ÷ fpm | 5.96×, 6.48×, 5.77×, 5.62×, 6.61× | 5.96× |
+| `/posts?page=3` | frankenphp ÷ fpm | 2.74×, 2.61×, 3.60×, 2.67×, 3.99× | 2.74× |
 
-- **pam-symfony-runtime and FrankenPHP** both boot the kernel once per worker. Round by round, pam-symfony-runtime served 2.2× to 2.9× the requests per second of FrankenPHP on the plain JSON route, 1.5× to 2.1× on `/users/42` and 1.6× to 1.9× on `/posts`, where building and encoding 50 records per request takes a larger share. Its p99 latency was lower than FrankenPHP's on every route in every round.
-- **FrankenPHP and PHP-FPM:** FrankenPHP served 3.0× to 4.4× the requests of PHP-FPM, round by round, on all three routes. Booting the kernel once instead of per request is most of the gain for both worker modes.
-- **pam-symfony-runtime and PHP-FPM:** 5.2× to 9.2×. On every route, the slowest round of each worker mode served more requests per second than PHP-FPM's fastest round, and pam-symfony-runtime's slowest beat FrankenPHP's fastest.
-- **Memory:** PHP-FPM uses the least, about 27 MiB for 4 children and nginx, against about 62 MiB for PAM's master, front and 4 workers (part of that is the 36 extra extensions in PAM's PHP, see above) and about 143 MiB for FrankenPHP's single process.
-- FrankenPHP ran with `symfony/runtime`'s defaults, as an application that follows the Symfony documentation gets them. Its worker script restarts every 500 requests (`FRANKENPHP_LOOP_MAX`), which boots the kernel again; pam-symfony-runtime does not recycle workers unless `--max-requests` is given. This run did not measure FrankenPHP with a higher limit.
-- FrankenPHP runs PHP 8.6.1, the PHP of its official static build; the other two run PHP 8.5.
+PHP settings read from a live worker of each runtime (`/settings`):
+
+| Setting | pam | frankenphp | fpm |
+|---|---|---|---|
+| `php` | 8.5.14 | 8.6.1 | 8.5.14 |
+| `sapi` | embed | frankenphp | fpm-fcgi |
+| `opcache` | true | true | true |
+| `jit` | tracing | tracing | tracing |
+| `jit_on` | true | true | true |
+| `jit_buffer_size` | 134217712 | 134217712 | 134217712 |
+| `validate_timestamps` | false | false | false |
+| `memory_limit` | 128M | 128M | 128M |
+| `realpath_cache_size` | 4096K | 4096K | 4096K |
+| `extensions` | 56 | 79 | 20 |
+
+- **pam-symfony-runtime and FrankenPHP** both boot the kernel once per worker. Round by round, pam-symfony-runtime served 1.8× to 2.4× the requests per second of FrankenPHP on the plain JSON route, 1.5× to 2.5× on `/users/42` and 1.6× to 2.5× on `/posts`. Its p99 latency was lower than FrankenPHP's in 14 of the 15 route-rounds.
+- **FrankenPHP and PHP-FPM:** FrankenPHP served 2.6× to 5.4× the requests of PHP-FPM, round by round. Booting the kernel once instead of per request is most of the gain for both worker modes.
+- **pam-symfony-runtime and PHP-FPM:** 5.3× to 13.2×. On every route, the slowest round of each worker mode served more requests per second than PHP-FPM's fastest round, and pam-symfony-runtime's slowest beat FrankenPHP's fastest.
+- **Memory:** PHP-FPM uses the least, about 27 MiB for 4 children and nginx, against about 63 MiB for PAM's master, front and 4 workers (part of that is the 36 extra extensions in PAM's PHP, see above) and about 144 MiB for FrankenPHP's single process.
+- **Why the gap is wider than with CodeIgniter**, where the two worker modes are within noise of each other ([pam-codeigniter's benchmark](https://github.com/push-in/pam-codeigniter/tree/main/benchmarks)): a warm Symfony kernel does little per request. Under pam-symfony-runtime, the 4 server cores spent about 0.2 to 0.4 ms per request (4 cores ÷ req/s), against 1 to 2.5 ms inside `CodeIgniter::run()` alone for CodeIgniter. What the server itself does per request (HTTP, handing the request to PHP, building `$_SERVER` and the `Request`) is therefore a much larger share here. What we ruled out, by measuring: the PHP settings (the same in all three, table above); the 500-request worker restart of `symfony/runtime`'s FrankenPHP runner (with `FRANKENPHP_LOOP_MAX=0` and a request counter that proved the worker no longer restarted, pam ÷ FrankenPHP was 1.5× to 2.6× in two rounds, against 1.8× to 2.6× with the default 500 in the two rounds next to them: no consistent change); and Caddy's file server (this run turns it off, see below). We did not profile inside FrankenPHP, so we do not say which part of its request path costs the difference.
+- FrankenPHP runs with `symfony/runtime`'s defaults, as an application that follows the Symfony documentation gets them; the Caddyfile turns off the file server and sends every request to `index.php` (`php_server { file_server off; try_files index.php }`), as FrankenPHP's performance guide recommends.
+- FrankenPHP runs PHP 8.6.1, the PHP of its official static build; the other two run PHP 8.5. OPcache and JIT settings are the same in all three (table above).
+- That static build is linked against musl libc. FrankenPHP's own performance guide says PHP is slower with musl and recommends a glibc build for production; this benchmark used the static release binary, so its FrankenPHP figures may be lower than a glibc build would give.
 - The three servers answer each route with the same bytes: the script compares every body with the first runtime's and stops if one differs.
+
+Earlier runs, the same day: [`results/20261224T164317Z.csv`](results/20261224T164317Z.csv) had the same settings, checked through `/settings`, but Caddy's plain `php_server` with its file server; pam-symfony-runtime ÷ FrankenPHP was 2.1× to 2.8× on the medians of the ratios. Turning the file server off narrowed that to 1.75× to 2.1× here. [`results/20261224T144008Z.csv`](results/20261224T144008Z.csv) (plain `php_server`, no `/settings` check) gave 1.85× to 2.35×.

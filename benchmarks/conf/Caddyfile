@@ -26,7 +26,12 @@
 	}
 }
 
+# every route is the application's: no file-system lookup before PHP, as
+# FrankenPHP's performance guide recommends (docs/performance.md)
 http://127.0.0.1:@PORT@ {
 	root * @APP@/public
-	php_server
+	php_server {
+		file_server off
+		try_files index.php
+	}
 }
