@@ -166,6 +166,16 @@ for each request (7.4.26, 8.1.14, 8.2.1 or newer, the releases the FrankenPHP
 runner of `symfony/runtime` needs for the same reason). With older releases,
 `trusted_proxies: REMOTE_ADDR` would trust no proxy at all.
 
+## Performance
+
+On one laptop CPU, with 4 workers, the same Symfony 8.2 application and
+`vendor/` and the same OPcache and JIT settings, pam-symfony-runtime served
+1.9× to 2.4× the requests per second of FrankenPHP's worker mode and 5.9× to
+8.0× those of nginx + PHP-FPM (medians of 5 rounds, three routes), with the
+lowest p99 latency of the three on every route. It used about 62 MiB, against
+27 MiB for PHP-FPM and nginx and 143 MiB for FrankenPHP. Method, raw results,
+each round's ratios and the script are in [`benchmarks/`](benchmarks).
+
 ## Writing code that runs in a worker
 
 Services live as long as the worker. The rules are the ones of FrankenPHP's

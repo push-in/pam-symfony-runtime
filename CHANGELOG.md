@@ -25,3 +25,11 @@ All notable changes to pam-symfony-runtime will be documented here.
 - Conflicts with `symfony/http-kernel` releases that resolve the
   `REMOTE_ADDR` trusted proxy at boot only (before 7.4.26, 8.1.14 and 8.2.1):
   the kernel boots before the worker's first request.
+- `benchmarks/run.sh` compares pam-symfony-runtime with FrankenPHP's worker
+  mode (`symfony/runtime`'s own runner) and nginx + PHP-FPM on the same
+  application, with the PHP settings of a `pam start` worker (tracing JIT, no
+  timestamp checks) for all three, alternating the runtimes round by round.
+  It checks each runtime's `APP_RUNTIME_MODE`, stops when two runtimes answer
+  a route with different bytes or a binary that is set cannot run, keeps the
+  raw CSV in `benchmarks/results/`, prints each round's ratios, and stops its
+  servers on Ctrl-C or `SIGTERM`.
