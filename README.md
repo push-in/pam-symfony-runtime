@@ -13,11 +13,11 @@ vendor/bin/pam-symfony start --workers 4 --port 8000
 
 ## Status
 
-Unreleased. Tested with Symfony 7.4 and 8.2 on PAM 2.2.28 to 2.2.43.
+Unreleased. Tested with Symfony 7.4 and 8.2 on PAM 2.2.29 to 2.2.43.
 
 ## Requirements
 
-- PAM 2.2.28 or newer (`curl -fsSL https://github.com/push-in/pam/releases/latest/download/install.sh | sh`),
+- PAM 2.2.29 or newer (`curl -fsSL https://github.com/push-in/pam/releases/latest/download/install.sh | sh`),
   on Linux or macOS. The workers run on the PHP inside PAM.
 - Symfony 7.4 or 8.x with `symfony/runtime`, which every Symfony skeleton has.
 - PHP 8.2 or newer for Composer and the `pam-symfony` command.
@@ -71,6 +71,54 @@ first, then `extra.runtime` in `composer.json`:
 - Warm the cache before starting (`php bin/console cache:warmup`): each worker
   boots the kernel at start, before it takes requests.
 - `--max-requests N` bounds what a slow leak can grow to.
+- PAM serves the application, not the files in `public/`: a stylesheet, a
+  script or an AssetMapper file (`public/assets/`) answers 404 from Symfony.
+  Let the proxy serve them and pass the rest to PAM, for instance with nginx:
+
+  ```nginx
+  root /srv/app/public;
+
+  location / {
+      try_files $uri @pam;
+  }
+
+  # public/index.php is the front controller, never a file to send
+  location ~ \.php$ {
+      return 404;
+  }
+
+  location @pam {
+      proxy_pass http://127.0.0.1:8000;
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+  }
+  ```
+
+  or with Caddy:
+
+  ```caddyfile
+  example.com {
+      root * /srv/app/public
+      @static {
+          file
+          not path *.php
+      }
+      handle @static {
+          file_server
+      }
+      handle {
+          reverse_proxy 127.0.0.1:8000
+      }
+  }
+  ```
+
+- Sessions use PHP's `session.save_path` unless `framework.session.save_path`
+  says otherwise. PAM's `php.ini` points it at `/var/lib/php/sessions`; if the
+  workers cannot write there, every request that opens a session fails with
+  "Failed to start the session". Set
+  `framework.session.save_path: '%kernel.project_dir%/var/sessions/%kernel.environment%'`
+  or another directory the workers can write to.
 
 ## How it works
 
@@ -106,7 +154,11 @@ The kernel resets every `kernel.reset` service when the next request starts,
 as under FrankenPHP's worker mode. Between requests, the worker collects
 garbage cycles when PHP's root buffer is half full and resets the memory peak,
 so `memory_get_peak_usage()` (Monolog's `MemoryPeakUsageProcessor`, the
-profiler) reports each request's own peak.
+profiler) reports each request's own peak. It also puts
+`session.cookie_secure` back to its value after boot: with
+`cookie_secure: auto`, Symfony turns it on for an HTTPS request and relies on
+PHP to turn it off when the request ends, so a worker would otherwise send
+`Secure` session cookies to every plain HTTP request that follows.
 
 Because the kernel boots before the worker's first request, the package needs
 a `symfony/http-kernel` release that resolves the `REMOTE_ADDR` trusted proxy

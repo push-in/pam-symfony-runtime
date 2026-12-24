@@ -20,7 +20,8 @@ All notable changes to pam-symfony-runtime will be documented here.
   objects, `StreamedResponse` and `BinaryFileResponse` are streamed, and
   `kernel.terminate` runs once the body has been sent.
 - Between requests, the worker collects garbage cycles when PHP's root buffer
-  is half full and resets the memory peak.
+  is half full, resets the memory peak and puts `session.cookie_secure` back to
+  its value after boot (`cookie_secure: auto` turns it on for HTTPS requests).
 - Conflicts with `symfony/http-kernel` releases that resolve the
   `REMOTE_ADDR` trusted proxy at boot only (before 7.4.26, 8.1.14 and 8.2.1):
   the kernel boots before the worker's first request.
