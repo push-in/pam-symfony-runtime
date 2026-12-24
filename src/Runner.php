@@ -38,6 +38,11 @@ final class Runner implements RunnerInterface
      */
     private array $server = [];
 
+    /**
+     * @var string|false session.cookie_secure after boot
+     */
+    private string|false $cookieSecure = false;
+
     public function __construct(
         private readonly HttpKernelInterface|Response $application,
         private readonly string $host,
@@ -75,6 +80,8 @@ final class Runner implements RunnerInterface
                 // handle() boots again and reports the failure in the response
             }
         }
+
+        $this->cookieSecure = ini_get('session.cookie_secure');
     }
 
     /**
@@ -82,6 +89,7 @@ final class Runner implements RunnerInterface
      */
     public function handle(PamRequest $pamRequest, PamResponse $pamResponse): PamResponse
     {
+        $this->restoreCookieSecure();
         $request = $this->createRequest($pamRequest);
         $response = null;
         $level = ob_get_level();
@@ -113,6 +121,27 @@ final class Runner implements RunnerInterface
             }
             // memory_get_peak_usage() in the next request (Monolog, the profiler) is its own
             memory_reset_peak_usage();
+        }
+    }
+
+    /**
+     * PHP restores ini settings when a request ends, and Symfony counts on
+     * it: with cookie_secure "auto", the session storage factory sets
+     * session.cookie_secure for an HTTPS request and never unsets it. In a
+     * worker the setting would stay, and every later plain HTTP request would
+     * get a Secure session cookie, which browsers drop. Other session settings
+     * are left alone: the storage sets its configured options again for each
+     * request, and the file handler sets session.save_path once, when it is
+     * built.
+     */
+    private function restoreCookieSecure(): void
+    {
+        if (false === $this->cookieSecure || \PHP_SESSION_ACTIVE === session_status()) {
+            // no session extension, or a session left open: PHP refuses the change
+            return;
+        }
+        if (ini_get('session.cookie_secure') !== $this->cookieSecure) {
+            ini_set('session.cookie_secure', $this->cookieSecure);
         }
     }
 

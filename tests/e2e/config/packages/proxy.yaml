@@ -1,0 +1,4 @@
+# curl stands in for a TLS-terminating proxy on the same host
+framework:
+    trusted_proxies: '127.0.0.1'
+    trusted_headers: ['x-forwarded-proto']

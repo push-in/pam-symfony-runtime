@@ -192,6 +192,25 @@ final class RunnerTest extends TestCase
         self::assertSame('', $response['body']);
     }
 
+    public function testSessionSettingsOfOneRequestDoNotReachTheNext(): void
+    {
+        // cookie_secure: auto sets session.cookie_secure for an HTTPS request
+        // only, counting on PHP to restore the ini setting when it ends
+        $report = $this->serve([
+            ['method' => 'GET', 'uri' => '/login/ada'],
+            ['method' => 'GET', 'uri' => '/login/ada', 'https' => true],
+            ['method' => 'GET', 'uri' => '/login/ada'],
+        ]);
+
+        $cookies = [];
+        foreach ([0, 1, 2] as $index) {
+            $cookie = $this->response($report, $index)['headers']['set-cookie'][0] ?? '';
+            self::assertStringStartsWith('PHPSESSID=', $cookie);
+            $cookies[] = 1 === preg_match('/;\s*secure(;|$)/i', $cookie);
+        }
+        self::assertSame([false, true, false], $cookies, 'an HTTP request after an HTTPS one got a Secure session cookie');
+    }
+
     public function testAnExceptionIsTheApplicationsErrorPageAndTheWorkerGoesOn(): void
     {
         $report = $this->serve([

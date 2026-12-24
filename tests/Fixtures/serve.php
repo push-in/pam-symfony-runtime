@@ -18,7 +18,7 @@ use Pam\SymfonyRuntime\WorkerBootstrap;
 require_once dirname(__DIR__, 2).'/vendor/autoload.php';
 
 /** @var list<string> $argv */
-/** @var list<array{method: string, uri: string, headers?: array<string, string>, body?: string, remote?: string, post?: array<string, string>, files?: array<string, array<string, mixed>>}> $requests */
+/** @var list<array{method: string, uri: string, headers?: array<string, string>, body?: string, remote?: string, https?: bool, post?: array<string, string>, files?: array<string, array<string, mixed>>}> $requests */
 $requests = json_decode($argv[1] ?? '[]', true, 512, JSON_THROW_ON_ERROR);
 
 $report = ['sapi' => PHP_SAPI];
@@ -32,14 +32,15 @@ if (!$runner instanceof Runner) {
 }
 
 $environment = $_SERVER;
-$runner->boot();
-$report['bootsBeforeRequests'] = Kernel::$boots;
-// what PAM's worker has: somewhere writable for sessions
+// what PAM's worker has: somewhere writable for sessions, set before the
+// runner boots, like a php.ini setting
 $sessions = sys_get_temp_dir().'/pam-symfony-runtime-tests/sessions';
 if (!is_dir($sessions)) {
     mkdir($sessions, 0o700, true);
 }
 ini_set('session.save_path', $sessions);
+$runner->boot();
+$report['bootsBeforeRequests'] = Kernel::$boots;
 
 $responses = [];
 foreach ($requests as $request) {
@@ -55,8 +56,8 @@ foreach ($requests as $request) {
         'QUERY_STRING' => (string) parse_url($uri, PHP_URL_QUERY),
         'SERVER_PROTOCOL' => 'HTTP/1.1',
         'REMOTE_ADDR' => $request['remote'] ?? '127.0.0.1',
-        'REQUEST_SCHEME' => 'http',
-        'HTTPS' => 'off',
+        'REQUEST_SCHEME' => ($request['https'] ?? false) ? 'https' : 'http',
+        'HTTPS' => ($request['https'] ?? false) ? 'on' : 'off',
         'REQUEST_TIME_FLOAT' => microtime(true),
         'REQUEST_TIME' => time(),
     ];

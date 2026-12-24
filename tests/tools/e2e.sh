@@ -55,7 +55,8 @@ composer require --no-interaction --no-progress --quiet \
     'pushinbr/pam-symfony-runtime:*@dev' symfony/orm-pack symfony/security-bundle symfony/mime
 
 cp -R "$package/tests/e2e/src/." src/
-cp "$package/tests/e2e/config/packages/security.yaml" "$package/tests/e2e/config/packages/session.yaml" config/packages/
+cp "$package/tests/e2e/config/packages/security.yaml" "$package/tests/e2e/config/packages/session.yaml" \
+    "$package/tests/e2e/config/packages/proxy.yaml" config/packages/
 cat > .env.local <<'ENV'
 APP_ENV=prod
 APP_DEBUG=0
@@ -97,6 +98,16 @@ jar="$work/cookies"
 expect 'session write' '{"value":"pam"}' "$(curl -fsS -c "$jar" "$base/session/pam")"
 expect 'session read with its cookie' '{"value":"pam"}' "$(curl -fsS -b "$jar" "$base/session")"
 expect 'no session without the cookie' '{"value":null}' "$(curl -fsS "$base/session")"
+
+# cookie_secure: auto. Behind TLS the cookie is Secure; a plain HTTP request on
+# the same worker afterwards must not inherit it (the ini setting survives)
+secure_flags() {
+    for i in 1 2 3 4; do
+        curl -fsS -D - -o /dev/null -H 'X-Forwarded-Proto: https' "$base/session/tls" | grep -ci '^set-cookie:.*; secure' || true
+        curl -fsS -D - -o /dev/null "$base/session/plain" | grep -ci '^set-cookie:.*; secure' || true
+    done | tr -d '\n'
+}
+expect 'session cookie Secure only behind TLS (2 workers)' '10101010' "$(secure_flags)"
 
 head -c 300000 /dev/urandom > "$work/upload.bin"
 sum=$(sha1sum "$work/upload.bin" | cut -d' ' -f1)
