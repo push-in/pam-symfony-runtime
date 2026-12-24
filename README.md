@@ -103,7 +103,16 @@ In each worker, `Pam\SymfonyRuntime\Runner`:
 5. runs `kernel.terminate` once the body has been sent.
 
 The kernel resets every `kernel.reset` service when the next request starts,
-as under FrankenPHP's worker mode.
+as under FrankenPHP's worker mode. Between requests, the worker collects
+garbage cycles when PHP's root buffer is half full and resets the memory peak,
+so `memory_get_peak_usage()` (Monolog's `MemoryPeakUsageProcessor`, the
+profiler) reports each request's own peak.
+
+Because the kernel boots before the worker's first request, the package needs
+a `symfony/http-kernel` release that resolves the `REMOTE_ADDR` trusted proxy
+for each request (7.4.26, 8.1.14, 8.2.1 or newer, the releases the FrankenPHP
+runner of `symfony/runtime` needs for the same reason). With older releases,
+`trusted_proxies: REMOTE_ADDR` would trust no proxy at all.
 
 ## Writing code that runs in a worker
 

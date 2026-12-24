@@ -220,6 +220,38 @@ final class RunnerTest extends TestCase
         self::assertStringContainsString('boom', $this->response($report, 0)['body']);
     }
 
+    public function testTheRemoteAddrTrustedProxyIsEachRequestsPeer(): void
+    {
+        // trusted_proxies: REMOTE_ADDR with a kernel booted before any request
+        // has a peer: Symfony resolves it again for each main request
+        $report = $this->serve([
+            ['method' => 'GET', 'uri' => '/client', 'remote' => '10.0.0.1', 'headers' => ['X-Forwarded-For' => '203.0.113.7']],
+            ['method' => 'GET', 'uri' => '/client', 'remote' => '10.0.0.2', 'headers' => ['X-Forwarded-For' => '198.51.100.9']],
+            ['method' => 'GET', 'uri' => '/client', 'remote' => '192.0.2.4'],
+        ]);
+
+        self::assertSame(1, $report['bootsBeforeRequests'] ?? null);
+        self::assertSame(['client' => '203.0.113.7'], $this->json($report, 0));
+        self::assertSame(['client' => '198.51.100.9'], $this->json($report, 1));
+        self::assertSame(['client' => '192.0.2.4'], $this->json($report, 2));
+    }
+
+    public function testEachRequestHasItsOwnMemoryPeak(): void
+    {
+        $report = $this->serve([
+            ['method' => 'GET', 'uri' => '/peak?allocate=1'],
+            ['method' => 'GET', 'uri' => '/peak'],
+        ]);
+
+        /** @var array{allocated: int, peak: int} $big */
+        $big = $this->json($report, 0);
+        /** @var array{allocated: int, peak: int} $small */
+        $small = $this->json($report, 1);
+        self::assertSame(16 << 20, $big['allocated']);
+        self::assertGreaterThan(16 << 20, $big['peak']);
+        self::assertLessThan($big['peak'] - (8 << 20), $small['peak'], 'the peak of the previous request leaked into the next one');
+    }
+
     /**
      * @param list<array<string, mixed>> $requests
      * @param array<string, string>      $environment

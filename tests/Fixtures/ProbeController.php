@@ -109,6 +109,21 @@ final class ProbeController
         return $response;
     }
 
+    #[Route('/client')]
+    public function client(Request $request): JsonResponse
+    {
+        return new JsonResponse(['client' => $request->getClientIp()]);
+    }
+
+    #[Route('/peak')]
+    public function peak(Request $request): JsonResponse
+    {
+        // 16 MiB that only this request needs
+        $allocated = $request->query->has('allocate') ? \strlen(str_repeat('x', 16 << 20)) : 0;
+
+        return new JsonResponse(['allocated' => $allocated, 'peak' => memory_get_peak_usage()]);
+    }
+
     #[Route('/boom')]
     public function boom(): Response
     {

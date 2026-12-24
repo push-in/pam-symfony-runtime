@@ -111,6 +111,8 @@ final class Runner implements RunnerInterface
                 // Collect cycles between requests, before PHP does it in the middle of one
                 gc_collect_cycles();
             }
+            // memory_get_peak_usage() in the next request (Monolog, the profiler) is its own
+            memory_reset_peak_usage();
         }
     }
 

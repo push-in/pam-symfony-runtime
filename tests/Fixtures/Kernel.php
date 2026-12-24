@@ -58,6 +58,9 @@ final class Kernel extends BaseKernel
             'http_method_override' => false,
             'session' => ['handler_id' => null, 'storage_factory_id' => 'session.storage.factory.native'],
             'router' => ['utf8' => true],
+            // behind a proxy whose address is not known in advance
+            'trusted_proxies' => 'REMOTE_ADDR',
+            'trusted_headers' => ['x-forwarded-for'],
         ]);
 
         $container->services()
