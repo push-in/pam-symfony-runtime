@@ -1,0 +1,20 @@
+parameters:
+    level: max
+    tmpDir: .phpstan-cache
+    treatPhpDocTypesAsCertain: false
+    paths:
+        - src
+        - bin/pam-symfony
+        - bin/pam-symfony-worker.php
+        - tests
+    reportUnmatchedIgnoredErrors: true
+    excludePaths:
+        analyse:
+            # a Symfony front controller: symfony/runtime's $context is untyped
+            - tests/Fixtures/public/index.php
+            # application code tests/tools/e2e.sh copies into a fresh Symfony
+            # project, with Doctrine and the security bundle
+            - tests/e2e
+    scanFiles:
+        # tests/tools/fetch-pam-runtime.sh
+        - .pam-runtime/bootstrap.php

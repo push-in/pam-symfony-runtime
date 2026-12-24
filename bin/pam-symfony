@@ -1,0 +1,135 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * `vendor/bin/pam-symfony start`: serves the Symfony application in the
+ * current directory from PAM workers, in the foreground.
+ */
+
+$pam = getenv('PAM_BINARY');
+if (!is_string($pam) || $pam === '') {
+    $pam = 'pam';
+}
+if (!str_contains($pam, '/')) {
+    foreach (explode(PATH_SEPARATOR, (string) getenv('PATH')) as $directory) {
+        if ($directory !== '' && is_file($directory.'/'.$pam) && is_executable($directory.'/'.$pam)) {
+            $pam = $directory.'/'.$pam;
+            break;
+        }
+    }
+}
+
+/**
+ * @param list<string> $arguments
+ *
+ * @return array{options: array<string, string>, pam: list<string>}
+ */
+function pam_symfony_parse(array $arguments): array
+{
+    $parsed = ['options' => [], 'pam' => []];
+    for ($index = 0; $index < count($arguments); ++$index) {
+        $argument = $arguments[$index];
+        if (!str_starts_with($argument, '--')) {
+            fwrite(STDERR, "pam-symfony: unexpected argument {$argument}\n");
+            exit(64);
+        }
+        [$option, $value] = str_contains($argument, '=')
+            ? explode('=', substr($argument, 2), 2)
+            : [substr($argument, 2), null];
+        if (!in_array($option, ['workers', 'host', 'port', 'front-controller'], true)) {
+            // a `pam start` option such as --max-requests: given to PAM unchanged, with its value
+            $parsed['pam'][] = $argument;
+            if ($value === null && isset($arguments[$index + 1]) && !str_starts_with($arguments[$index + 1], '-')) {
+                $parsed['pam'][] = $arguments[++$index];
+            }
+            continue;
+        }
+        if ($value === null) {
+            if (!isset($arguments[$index + 1])) {
+                fwrite(STDERR, "pam-symfony: --{$option} requires a value\n");
+                exit(64);
+            }
+            $value = $arguments[++$index];
+        }
+        $parsed['options'][$option] = $value;
+    }
+
+    return $parsed;
+}
+
+/** @var list<string> $argv */
+$mode = $argv[1] ?? 'start';
+if (array_intersect(array_slice($argv, 1), ['--help', '-h', 'help']) !== []) {
+    fwrite(STDOUT, <<<'TXT'
+        Usage: vendor/bin/pam-symfony start [--workers N] [--host HOST] [--port PORT] [--front-controller FILE] [PAM start options]
+
+        Serves the Symfony application in the current directory from PAM workers.
+        Each worker boots the kernel once (default front controller: public/index.php)
+        and handles one request at a time. Other options, such as --max-requests,
+        go to `pam start` unchanged.
+
+        TXT);
+    exit(0);
+}
+if ($mode !== 'start') {
+    fwrite(STDERR, "pam-symfony: expected start\n");
+    exit(64);
+}
+
+$parsed = pam_symfony_parse(array_slice($argv, 2));
+$options = $parsed['options'];
+
+$frontController = $options['front-controller'] ?? 'public/index.php';
+if (!is_file($frontController)) {
+    fwrite(STDERR, "pam-symfony: {$frontController} not found; run from a Symfony project or pass --front-controller\n");
+    exit(66);
+}
+if (isset($options['port']) && (!ctype_digit($options['port']) || (int) $options['port'] < 1 || (int) $options['port'] > 65535)) {
+    fwrite(STDERR, "pam-symfony: --port must be between 1 and 65535\n");
+    exit(64);
+}
+if (isset($options['workers']) && (!ctype_digit($options['workers']) || (int) $options['workers'] < 1)) {
+    fwrite(STDERR, "pam-symfony: --workers must be a positive integer\n");
+    exit(64);
+}
+
+$environment = getenv();
+$environment['PAM_SYMFONY_PROJECT_DIR'] = (string) getcwd();
+$environment['PAM_SYMFONY_FRONT_CONTROLLER'] = (string) realpath($frontController);
+if (isset($options['host'])) {
+    $environment['PAM_HOST'] = $options['host'];
+}
+if (isset($options['port'])) {
+    $environment['PAM_PORT'] = $options['port'];
+}
+
+$command = [$pam, 'start', __DIR__.'/pam-symfony-worker.php'];
+if (isset($options['workers'])) {
+    $command[] = '--workers';
+    $command[] = $options['workers'];
+}
+$command = array_merge($command, $parsed['pam']);
+
+// Hand the process to PAM, so that the terminal and the signals (Ctrl-C, a
+// supervisor's or a container runtime's SIGTERM to this PID) reach its master.
+// A child started with proc_open() would outlive a SIGTERM to this script and
+// keep the port.
+if (!str_starts_with($pam, '/')) {
+    $resolved = str_contains($pam, '/') ? realpath($pam) : false;
+    if ($resolved === false || !is_executable($resolved)) {
+        fwrite(STDERR, "pam-symfony: cannot find {$pam}; put pam on the PATH or set PAM_BINARY to its path\n");
+        exit(69);
+    }
+    $pam = $resolved;
+}
+if (!function_exists('pcntl_exec')) {
+    fwrite(STDERR, 'pam-symfony: this PHP ('.PHP_BINARY.') has no pcntl_exec(), so a SIGTERM would stop pam-symfony and leave PAM serving; '
+        ."run `{$pam} vendor/bin/pam-symfony start`, which uses PAM's own PHP, or enable the pcntl extension\n");
+    exit(69);
+}
+
+pcntl_exec($pam, array_slice($command, 1), $environment);
+fwrite(STDERR, "pam-symfony: cannot run {$pam}\n");
+exit(70);

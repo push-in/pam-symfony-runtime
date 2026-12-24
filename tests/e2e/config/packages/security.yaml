@@ -1,0 +1,13 @@
+security:
+    password_hashers:
+        Symfony\Component\Security\Core\User\InMemoryUser: plaintext
+    providers:
+        users:
+            memory:
+                users:
+                    ada: { password: secret, roles: [ROLE_USER] }
+                    bob: { password: secret, roles: [ROLE_USER] }
+    firewalls:
+        main:
+            stateless: true
+            http_basic: ~
