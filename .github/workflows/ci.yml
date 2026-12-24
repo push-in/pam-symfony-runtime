@@ -28,8 +28,8 @@ jobs:
         # release; bump both together.
         include:
           - php: '8.2'
-            pam: 2.2.28
-            sha256: d8c55005464301e153c43d6616d72f4dbe7c1a12324011175c35139a81fadfca
+            pam: 2.2.29
+            sha256: b600b6e7a46b247be0dc1e1bea2d4eb25d6f0b74c3cc0d9aeec709ffb1062688
             symfony: '7.4.*'
           - php: '8.5'
             pam: 2.2.43
