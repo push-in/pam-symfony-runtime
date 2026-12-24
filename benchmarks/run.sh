@@ -1,256 +1,305 @@
 #!/usr/bin/env bash
-# The same Symfony application on PAM (this runtime), FrankenPHP in worker mode
-# and nginx + PHP-FPM: requests per second, latency percentiles and memory.
+# Serves one Symfony application (symfony/skeleton with the controller of app/)
+# with pam-symfony-runtime, FrankenPHP's worker mode (symfony/runtime's own
+# FrankenPHP runner) and nginx + PHP-FPM, loads each route with wrk and prints
+# req/s, p99 latency and the memory of the whole server (PSS of every process it
+# runs).
 #
-#   benchmarks/run.sh [results.md]
+#   benchmarks/run.sh
 #
-# Environment (defaults in brackets):
-#   PAM_BINARY [pam]  PHP_FPM_BINARY [php-fpm]
-#   FRANKENPHP_BINARY [unset: FrankenPHP is skipped]
-#   NGINX_BINARY [nginx]  WRK [wrk]  PHP [php]  COMPOSER [composer]
-#   WORKERS [4]  CONNECTIONS [64]  DURATION [20s]  ROUNDS [3]
-#   SERVER_CPUS [0-3]  CLIENT_CPUS [4-7]   (taskset lists: keep them apart)
-#   SKELETON [^8.2]  PORT [18451]
+# Each runtime that has a binary takes part; a binary that is set but cannot be
+# run stops the script before anything starts. Environment, with defaults:
+#   PAM_BIN=pam  FRANKENPHP_BIN=  PHP_FPM_BIN=  NGINX_BIN=  WRK_BIN=wrk  PHP_BIN=php
+#   WORKERS=4 CONNECTIONS=64 THREADS=2 DURATION=20s WARMUP=5s ROUNDS=3
+#   SERVER_CPUS=0-3 CLIENT_CPUS=4-5   (taskset lists; server and wrk never share a core)
+#   SKELETON=8.2.* PORT=18451 RESULTS=benchmarks/results
+#
+# Rounds go runtime after runtime (A B C, A B C, ...) so that a slow moment of
+# the machine does not land on one runtime only; the tables show the median.
+#
+# Before timing, the script reads the PHP settings of a live worker of each
+# runtime (the app's /settings route: OPcache, JIT, timestamp checks, PHP
+# version), writes them to the .env file and stops if the OPcache and JIT
+# settings differ between runtimes.
 set -euo pipefail
 
-package=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out=${1:-}
-pam=${PAM_BINARY:-pam}
-frankenphp=${FRANKENPHP_BINARY:-}
-fpm=${PHP_FPM_BINARY:-php-fpm}
-nginx=${NGINX_BINARY:-nginx}
-wrk=${WRK:-wrk}
-php=${PHP:-php}
-composer=${COMPOSER:-composer}
-workers=${WORKERS:-4}
-connections=${CONNECTIONS:-64}
-duration=${DURATION:-20s}
-rounds=${ROUNDS:-3}
-server_cpus=${SERVER_CPUS:-0-3}
-client_cpus=${CLIENT_CPUS:-4-7}
-skeleton=${SKELETON:-^8.2}
-port=${PORT:-18451}
+bench=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+package=$(dirname "$bench")
+
+PAM_BIN=${PAM_BIN:-pam}
+FRANKENPHP_BIN=${FRANKENPHP_BIN:-}
+PHP_FPM_BIN=${PHP_FPM_BIN:-}
+NGINX_BIN=${NGINX_BIN:-}
+WRK_BIN=${WRK_BIN:-wrk}
+PHP_BIN=${PHP_BIN:-php}
+SKELETON=${SKELETON:-8.2.*}
+WORKERS=${WORKERS:-4}
+CONNECTIONS=${CONNECTIONS:-64}
+THREADS=${THREADS:-2}
+DURATION=${DURATION:-20s}
+WARMUP=${WARMUP:-5s}
+ROUNDS=${ROUNDS:-3}
+SERVER_CPUS=${SERVER_CPUS:-0-3}
+CLIENT_CPUS=${CLIENT_CPUS:-4-5}
+PORT=${PORT:-18451}
+RESULTS=${RESULTS:-$bench/results}
+
+routes=('/' '/users/42?fields=name,email' '/posts?page=3')
 work=$(mktemp -d)
-app="$work/app"
 server=
-fpm_pid=
 
 stop_server() {
-    if [ -n "$server" ] && kill -0 "$server" 2>/dev/null; then
-        kill -TERM "$server" 2>/dev/null || true
-        wait "$server" 2>/dev/null || true
-    fi
+    [ -n "$server" ] || return 0
+    kill -TERM "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
     server=
-}
-cleanup() {
-    stop_server
-    if [ -n "$fpm_pid" ] && kill -0 "$fpm_pid" 2>/dev/null; then
-        kill -TERM "$fpm_pid" 2>/dev/null || true
-        wait "$fpm_pid" 2>/dev/null || true
+    # nginx and PHP-FPM run as two trees
+    if [ -f "$work/run/fpm.pid" ]; then
+        kill -TERM "$(cat "$work/run/fpm.pid")" 2>/dev/null || true
+        wait "$(cat "$work/run/fpm.pid")" 2>/dev/null || true
+        rm -f "$work/run/fpm.pid"
     fi
-    if [ -n "${BENCH_KEEP:-}" ]; then echo "bench: keeping $work" >&2; else rm -rf "$work"; fi
+    for _ in $(seq 1 100); do
+        port_busy || return 0
+        sleep 0.1
+    done
+    echo "run.sh: port $PORT still in use after stopping the server" >&2
+    exit 1
 }
+cleanup() { stop_server; rm -rf "$work"; }
 trap cleanup EXIT
+# a signal (Ctrl-C, a timeout) exits through the EXIT trap too, so no server or wrk is left behind
+trap 'exit 130' INT TERM
 
-# --- the application -------------------------------------------------------
-mkdir "$work/pam-symfony-runtime"
-tar -C "$package" --exclude=./vendor --exclude=./.git --exclude=./composer.lock \
-    --exclude=./.phpstan-cache --exclude=./.phpunit.cache --exclude=./.pam-runtime -cf - . | tar -C "$work/pam-symfony-runtime" -xf -
-"$composer" create-project --no-interaction --no-progress --quiet symfony/skeleton "$app" "$skeleton"
-cd "$app"
-"$composer" config repositories.pam-symfony-runtime "{\"type\": \"path\", \"url\": \"$work/pam-symfony-runtime\", \"options\": {\"symlink\": false}}"
-"$composer" require --no-interaction --no-progress --quiet 'pushinbr/pam-symfony-runtime:*@dev'
-cp "$package/benchmarks/BenchController.php" src/Controller/
-"$composer" dump-autoload --no-interaction --quiet --optimize --classmap-authoritative
-printf 'APP_ENV=prod\nAPP_DEBUG=0\n' > .env.local
-APP_ENV=prod APP_DEBUG=0 "$php" bin/console cache:clear --quiet
+port_busy() { ss -Htln "sport = :$PORT" | grep -q .; }
 
-# PAM's own settings in its workers (OPcache without timestamp checks, the
-# tracing JIT), given to FrankenPHP and PHP-FPM too
-ini="$work/php.ini"
-cat > "$ini" <<INI
-opcache.enable=1
-opcache.enable_cli=1
-opcache.validate_timestamps=0
-opcache.memory_consumption=128
-opcache.jit=tracing
-opcache.jit_buffer_size=128M
-memory_limit=128M
-display_errors=0
-log_errors=1
-INI
+# every process under a PID, the PID included
+tree() {
+    local pid=$1 child
+    echo "$pid"
+    # shellcheck disable=SC2013 # one PID per word
+    for child in $(cat /proc/"$pid"/task/*/children 2>/dev/null); do
+        tree "$child"
+    done
+}
+
+# proportional set size of whole process trees, in MiB (shared pages counted once)
+pss_mib() {
+    local pid total=0 kib
+    for pid in $(for root in "$@"; do tree "$root"; done | sort -u); do
+        kib=$(awk '/^Pss:/ {print $2}' /proc/"$pid"/smaps_rollup 2>/dev/null || true)
+        total=$((total + ${kib:-0}))
+    done
+    awk -v k="$total" 'BEGIN {printf "%.1f", k / 1024}'
+}
+
+render() { # template output
+    sed -e "s#@RUN@#$work/run#g" -e "s#@APP@#$work/app#g" -e "s#@PORT@#$PORT#g" \
+        -e "s#@WORKERS@#$WORKERS#g" -e "s#@NGINX_WORKERS@#$(( (WORKERS + 1) / 2 ))#g" "$1" > "$2"
+}
 
 wait_ready() {
     for _ in $(seq 1 200); do
-        curl -fsS -o /dev/null "http://127.0.0.1:$port/hello" 2>/dev/null && return 0
-        kill -0 "$server" 2>/dev/null || { echo "bench: server exited" >&2; cat "$work/server.log" >&2; exit 1; }
+        if curl -fs -o /dev/null "http://127.0.0.1:$PORT/"; then
+            return 0
+        fi
+        kill -0 "$server" 2>/dev/null || { echo "run.sh: the $1 server exited; log:" >&2; cat "$work/run/$1.log" >&2; exit 1; }
         sleep 0.1
     done
-    echo "bench: server not ready" >&2; cat "$work/server.log" >&2; exit 1
+    echo "run.sh: the $1 server did not answer in 20 s" >&2
+    exit 1
 }
 
-# PSS of every process of the server tree (threads once), in MB
-memory() {
-    local pids total=0
-    pids=$(pstree -pT "$server" 2>/dev/null | grep -o '([0-9]\+)' | tr -d '()' || echo "$server")
-    for pid in $pids; do
-        kb=$(awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null || echo 0)
-        total=$((total + ${kb:-0}))
-    done
-    awk -v kb="$total" 'BEGIN { printf "%.1f", kb / 1024 }'
+start_pam() {
+    (cd "$work/app" && PAM_BINARY="$PAM_BIN" exec taskset -c "$SERVER_CPUS" "$PAM_BIN" vendor/bin/pam-symfony start \
+        --workers "$WORKERS" --port "$PORT") > "$work/run/pam.log" 2>&1 &
+    server=$!
 }
 
-results="$work/results.tsv"
-: > "$results"
-
-measure() { # server-name expected-mode
-    local name=$1 path mode
-    mode=$(curl -fsS "http://127.0.0.1:$port/mode")
-    [ "$mode" = "$2" ] || { echo "bench: $name runs in mode '$mode', expected '$2'" >&2; exit 1; }
-    for path in /hello /work; do
-        # warm every worker up
-        taskset -c "$client_cpus" "$wrk" -t 2 -c "$connections" -d 5s "http://127.0.0.1:$port$path" > /dev/null
-        for round in $(seq 1 "$rounds"); do
-            taskset -c "$client_cpus" "$wrk" -t 4 -c "$connections" -d "$duration" --latency "http://127.0.0.1:$port$path" > "$work/wrk.txt"
-            rps=$(awk '/^Requests\/sec:/ {print $2}' "$work/wrk.txt")
-            p50=$(awk '$1 == "50%" {print $2}' "$work/wrk.txt")
-            p99=$(awk '$1 == "99%" {print $2}' "$work/wrk.txt")
-            errors=$(awk '/Non-2xx|Socket errors/ {print}' "$work/wrk.txt" | tr '\n' ' ')
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$path" "$round" "$rps" "$p50" "$p99" "$(memory)" "$errors" >> "$results"
-            echo "bench: $name $path round $round: $rps req/s, p50 $p50, p99 $p99 ${errors}"
-        done
-    done
+start_frankenphp() {
+    render "$bench/conf/Caddyfile" "$work/run/Caddyfile"
+    (cd "$work/app" && exec taskset -c "$SERVER_CPUS" "$FRANKENPHP_BIN" run \
+        --config "$work/run/Caddyfile" --adapter caddyfile) > "$work/run/frankenphp.log" 2>&1 &
+    server=$!
 }
 
-# --- PAM ---------------------------------------------------------------------
-PAM_BINARY="$pam" taskset -c "$server_cpus" "$php" vendor/bin/pam-symfony start --workers "$workers" --port "$port" > "$work/server.log" 2>&1 &
-server=$!
-wait_ready
-measure "PAM $("$pam" --version | awk '{print $2}')" 'web=1&worker=1'
-stop_server
+start_fpm() {
+    render "$bench/conf/php-fpm.conf" "$work/run/php-fpm.conf"
+    render "$bench/conf/nginx.conf" "$work/run/nginx.conf"
+    taskset -c "$SERVER_CPUS" "$PHP_FPM_BIN" --nodaemonize --fpm-config "$work/run/php-fpm.conf" \
+        -c "$bench/conf/php.ini" > "$work/run/fpm.log" 2>&1 &
+    echo $! > "$work/run/fpm.pid"
+    for _ in $(seq 1 100); do [ -S "$work/run/php-fpm.sock" ] && break; sleep 0.1; done
+    taskset -c "$SERVER_CPUS" "$NGINX_BIN" -c "$work/run/nginx.conf" -p "$work/run" > "$work/run/fpm-nginx.log" 2>&1 &
+    server=$!
+}
 
-# --- FrankenPHP, worker mode (only with FRANKENPHP_BINARY) ----------------------
-if [ -n "$frankenphp" ]; then
-cat > "$work/Caddyfile" <<CADDY
-{
-    admin off
-    auto_https off
-    frankenphp {
-        num_threads $workers
-        php_ini opcache.enable 1
-        php_ini opcache.validate_timestamps 0
-        php_ini opcache.memory_consumption 128
-        php_ini opcache.jit tracing
-        php_ini opcache.jit_buffer_size 128M
-        php_ini memory_limit 128M
-        worker {
-            file $app/public/index.php
-            num $workers
-        }
+for bin in PAM_BIN FRANKENPHP_BIN PHP_FPM_BIN NGINX_BIN WRK_BIN PHP_BIN; do
+    [ -z "${!bin}" ] || command -v "${!bin}" > /dev/null || {
+        echo "run.sh: $bin=${!bin} is not an executable file or command" >&2
+        exit 1
     }
-}
-:$port {
-    root * $app/public
-    php_server
-    log {
-        output discard
-    }
-}
-CADDY
-taskset -c "$server_cpus" "$frankenphp" run --config "$work/Caddyfile" > "$work/server.log" 2>&1 &
-server=$!
-wait_ready
-measure "FrankenPHP $("$frankenphp" version | awk '{print $2}') worker" 'web=1&worker=1'
-stop_server
-fi
+done
+[ -n "$FRANKENPHP_BIN" ] || echo "run.sh: FRANKENPHP_BIN is not set, FrankenPHP is skipped" >&2
+[ -n "$PHP_FPM_BIN" ] && [ -n "$NGINX_BIN" ] || echo "run.sh: PHP_FPM_BIN and NGINX_BIN are not both set, nginx + PHP-FPM is skipped" >&2
 
-# --- nginx + PHP-FPM ---------------------------------------------------------
-mkdir -p "$work/nginx/logs" "$work/nginx/tmp"
-cat > "$work/fpm.conf" <<FPM
-[global]
-error_log = $work/fpm.log
-daemonize = no
-[www]
-listen = $work/fpm.sock
-pm = static
-pm.max_children = $workers
-clear_env = no
-FPM
-cat > "$work/nginx.conf" <<NGINX
-daemon off;
-worker_processes 1;
-pid $work/nginx/nginx.pid;
-error_log $work/nginx/logs/error.log;
-events { worker_connections 4096; }
-http {
-    access_log off;
-    client_body_temp_path $work/nginx/tmp;
-    fastcgi_temp_path $work/nginx/tmp;
-    proxy_temp_path $work/nginx/tmp;
-    uwsgi_temp_path $work/nginx/tmp;
-    scgi_temp_path $work/nginx/tmp;
-    keepalive_requests 100000;
-    upstream php { server unix:$work/fpm.sock; }
-    server {
-        listen 127.0.0.1:$port;
-        root $app/public;
-        location / { try_files \$uri /index.php\$is_args\$args; }
-        location = /index.php {
-            fastcgi_pass php;
-            fastcgi_param SCRIPT_FILENAME $app/public/index.php;
-            fastcgi_param SCRIPT_NAME /index.php;
-            fastcgi_param REQUEST_METHOD \$request_method;
-            fastcgi_param REQUEST_URI \$request_uri;
-            fastcgi_param QUERY_STRING \$query_string;
-            fastcgi_param CONTENT_TYPE \$content_type;
-            fastcgi_param CONTENT_LENGTH \$content_length;
-            fastcgi_param SERVER_PROTOCOL \$server_protocol;
-            fastcgi_param SERVER_NAME \$server_name;
-            fastcgi_param SERVER_PORT \$server_port;
-            fastcgi_param REMOTE_ADDR \$remote_addr;
-            fastcgi_param HTTP_HOST \$host;
-            internal;
-        }
-    }
-}
-NGINX
-APP_ENV=prod APP_DEBUG=0 taskset -c "$server_cpus" "$fpm" --nodaemonize -c "$ini" -y "$work/fpm.conf" > "$work/fpm.out" 2>&1 &
-fpm_pid=$!
-taskset -c "$server_cpus" "$nginx" -p "$work/nginx" -c "$work/nginx.conf" > "$work/server.log" 2>&1 &
-server=$!
-wait_ready
-nginx_pid=$server
-measure_fpm() {
-    # memory counts nginx and PHP-FPM
-    local saved=$server
-    measure "nginx $("$nginx" -v 2>&1 | sed 's|.*/||') + PHP-FPM $("$fpm" -v | awk 'NR==1 {print $2}')" ''
-    server=$saved
-}
-memory() {
-    local total=0 pid kb
-    for root in "$nginx_pid" "$fpm_pid"; do
-        for pid in $(pstree -pT "$root" 2>/dev/null | grep -o '([0-9]\+)' | tr -d '()'); do
-            kb=$(awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null || echo 0)
-            total=$((total + ${kb:-0}))
-        done
-    done
-    awk -v kb="$total" 'BEGIN { printf "%.1f", kb / 1024 }'
-}
-measure_fpm
-stop_server
-kill -TERM "$fpm_pid" 2>/dev/null || true
-wait "$fpm_pid" 2>/dev/null || true
-
-# --- report ------------------------------------------------------------------
-report=$(
-    echo "| Server | Route | req/s (median of $rounds) | p50 | p99 | Memory (PSS, MB) |"
-    echo "|---|---|---:|---:|---:|---:|"
-    cut -f1,2 "$results" | sort -u | while IFS=$'\t' read -r name path; do
-        awk -F'\t' -v n="$name" -v p="$path" '$1 == n && $2 == p' "$results" | sort -t$'\t' -k4,4n | awk -F'\t' -v rounds="$rounds" '
-            NR == int((rounds + 1) / 2) { printf "| %s | `%s` | %.0f | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7 }'
-    done
-    echo
-    echo "Symfony $(cd "$app" && "$composer" show symfony/http-kernel | sed -n 's/^versions : \* //p'), $workers workers, wrk -t4 -c$connections -d$duration on CPUs $client_cpus, servers on CPUs $server_cpus, $(nproc) CPUs, $(uname -sr)."
+# symfony/skeleton in production mode, with pam-symfony-runtime installed the
+# way Composer installs it from Packagist and the benchmark's controller on top
+mkdir -p "$work/pam-symfony-runtime" "$work/run" "$work/bodies" "$work/settings" "$RESULTS"
+tar -C "$package" --exclude=./vendor --exclude=./.git --exclude=./composer.lock --exclude=./benchmarks/results \
+    --exclude=./.phpstan-cache --exclude=./.phpunit.cache --exclude=./.pam-runtime -cf - . | tar -C "$work/pam-symfony-runtime" -xf -
+composer create-project --no-interaction --no-progress --quiet symfony/skeleton "$work/app" "$SKELETON"
+(
+    cd "$work/app"
+    composer config repositories.pam-symfony-runtime \
+        "{\"type\": \"path\", \"url\": \"$work/pam-symfony-runtime\", \"options\": {\"symlink\": false, \"versions\": {\"pushinbr/pam-symfony-runtime\": \"0.1.0\"}}}"
+    composer require --no-interaction --no-progress --quiet pushinbr/pam-symfony-runtime:0.1.0
+    cp -R "$bench/app/." .
+    # what Symfony's deployment guide does: compiled .env, optimized autoloader, warm cache
+    composer dump-env prod --quiet
+    composer dump-autoload --no-interaction --quiet --no-dev --classmap-authoritative
+    "$PHP_BIN" bin/console cache:clear --quiet
 )
-echo "$report"
-[ -z "$out" ] || { echo "$report" > "$out"; cp "$results" "${out%.md}.tsv"; }
+
+runtimes=(pam)
+[ -z "$FRANKENPHP_BIN" ] || runtimes+=(frankenphp)
+[ -z "$PHP_FPM_BIN" ] || [ -z "$NGINX_BIN" ] || runtimes+=(fpm)
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+csv="$RESULTS/$stamp.csv"
+echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes" > "$csv"
+
+{
+    echo "date: $(date -u +%FT%TZ)"
+    echo "cpu: $(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -1), $(nproc) threads"
+    echo "kernel: $(uname -r)"
+    echo "load before: $(cut -d' ' -f1-3 /proc/loadavg)"
+    echo "server cpus: $SERVER_CPUS, wrk cpus: $CLIENT_CPUS"
+    echo "workers: $WORKERS, wrk: -t$THREADS -c$CONNECTIONS -d$DURATION, warmup $WARMUP, rounds $ROUNDS"
+    echo "pam: $("$PAM_BIN" --version)"
+    [ -z "$FRANKENPHP_BIN" ] || echo "frankenphp: $("$FRANKENPHP_BIN" version)"
+    [ -z "$PHP_FPM_BIN" ] || echo "php-fpm: $("$PHP_FPM_BIN" -v | head -1)"
+    [ -z "$NGINX_BIN" ] || echo "nginx: $("$NGINX_BIN" -v 2>&1)"
+    echo "wrk: $("$WRK_BIN" -v 2>&1 | head -1)"
+    echo "symfony: http-kernel $(cd "$work/app" && composer show symfony/http-kernel | sed -n 's/^versions : \* //p'), runtime $(cd "$work/app" && composer show symfony/runtime | sed -n 's/^versions : \* //p')"
+} | tee "$RESULTS/$stamp.env"
+
+# what a live worker of the runtime runs with; the OPcache and JIT part must be
+# the same for every runtime, or the numbers compare different PHP setups
+record_settings() {
+    local file="$work/settings/$1.json"
+    curl -fs -o "$file" "http://127.0.0.1:$PORT/settings" || {
+        echo "run.sh: $1 did not answer /settings" >&2
+        exit 1
+    }
+    echo "settings $1: $(cat "$file")" >> "$RESULTS/$stamp.env"
+    python3 - "$work/settings/${runtimes[0]}.json" "$file" <<'PY' || exit 1
+import json, sys
+keys = ["opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size"]
+a, b = (json.load(open(f)) for f in sys.argv[1:3])
+if not b["opcache"] or not b["jit_on"]:
+    sys.exit(f"run.sh: {sys.argv[2]}: OPcache or the JIT is off: {b}")
+diff = {k: (a[k], b[k]) for k in keys if a[k] != b[k]}
+if diff:
+    sys.exit(f"run.sh: PHP settings differ from the first runtime's (first, this one): {diff}")
+PY
+}
+
+# wrk's --latency figure, in milliseconds
+to_ms() {
+    awk -v v="$1" 'BEGIN {
+        n = v + 0; u = v; sub(/^[0-9.]+/, "", u)
+        if (u == "us") n /= 1000; else if (u == "s") n *= 1000; else if (u == "m") n *= 60000
+        printf "%.2f", n
+    }'
+}
+
+for round in $(seq 1 "$ROUNDS"); do
+    for runtime in "${runtimes[@]}"; do
+        port_busy && { echo "run.sh: port $PORT is taken before $runtime starts" >&2; exit 1; }
+        "start_$runtime"
+        wait_ready "$runtime"
+        # the long-running modes boot the kernel once per worker; PHP-FPM boots it per request
+        mode=$(curl -fsS "http://127.0.0.1:$PORT/mode")
+        expected='web=1&worker=1'
+        [ "$runtime" != fpm ] || expected=
+        [ "$mode" = "$expected" ] || { echo "run.sh: $runtime serves in mode '$mode', expected '$expected'" >&2; exit 1; }
+        pids=("$server")
+        [ "$runtime" != fpm ] || pids+=("$(cat "$work/run/fpm.pid")")
+        [ "$round" != 1 ] || record_settings "$runtime"
+
+        for route in "${routes[@]}"; do
+            url="http://127.0.0.1:$PORT$route"
+            # a misrouted server answers fast too: check the answer before timing it
+            check=$(curl -s -o "$work/run/body" -w '%{http_code} %{content_type}' "$url")
+            if [[ "$check" != "200 application/json"* ]] || ! grep -q '"' "$work/run/body"; then
+                echo "run.sh: $runtime answered $route with '$check': $(head -c 300 "$work/run/body")" >&2
+                exit 1
+            fi
+            # every runtime must answer the same bytes, or the numbers compare different work
+            body="$work/bodies/$(printf '%s' "$route" | md5sum | cut -c1-16)"
+            if [ ! -f "$body" ]; then
+                cp "$work/run/body" "$body"
+            elif ! cmp -s "$body" "$work/run/body"; then
+                echo "run.sh: $runtime answered $route with another body than ${runtimes[0]}: $(head -c 300 "$work/run/body")" >&2
+                exit 1
+            fi
+            taskset -c "$CLIENT_CPUS" "$WRK_BIN" -t"$THREADS" -c"$CONNECTIONS" -d"$WARMUP" "$url" > /dev/null
+            out=$(taskset -c "$CLIENT_CPUS" "$WRK_BIN" -t"$THREADS" -c"$CONNECTIONS" -d"$DURATION" --latency "$url")
+            rps=$(awk '/^Requests\/sec:/ {print $2}' <<< "$out")
+            p50=$(to_ms "$(awk '$1 == "50%" {print $2}' <<< "$out")")
+            p99=$(to_ms "$(awk '$1 == "99%" {print $2}' <<< "$out")")
+            errors=$(awk '/Non-2xx|Socket errors/ {s = s $0 "; "} END {print s}' <<< "$out" | tr ',' ' ')
+            pss=$(pss_mib "${pids[@]}")
+            procs=$(for root in "${pids[@]}"; do tree "$root"; done | sort -u | wc -l)
+            echo "$round,$runtime,\"$route\",$rps,$p50,$p99,${errors:-0},$pss,$procs" | tee -a "$csv"
+        done
+        stop_server
+    done
+done
+
+echo
+echo "medians of $ROUNDS rounds ($csv)"
+python3 - "$csv" <<'PY'
+import csv, statistics, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+cells = {}
+for r in rows:
+    cells.setdefault((r["route"], r["runtime"]), []).append(r)
+print("| Route | Runtime | req/s (median) | req/s (min–max) | p50 ms | p99 ms | memory MiB (PSS) | processes | errors |")
+print("|---|---|---:|---:|---:|---:|---:|---:|---|")
+for (route, runtime), rs in cells.items():
+    med = lambda k: statistics.median(float(x[k]) for x in rs)
+    rps = [float(x["rps"]) for x in rs]
+    errors = sorted({x["errors"] for x in rs} - {"0"})
+    print(f"| `{route}` | {runtime} | {med('rps'):,.0f} | {min(rps):,.0f}–{max(rps):,.0f} | {med('p50_ms'):.2f} | {med('p99_ms'):.2f} | {med('pss_mib'):.1f} | {rs[0]['processes']} | {'; '.join(errors) or 'none'} |")
+
+# req/s of one runtime over another's in the same round: the machine's slow
+# moments hit both sides of a ratio
+runtimes = list(dict.fromkeys(r["runtime"] for r in rows))
+routes = list(dict.fromkeys(r["route"] for r in rows))
+rps = {(r["round"], r["runtime"], r["route"]): float(r["rps"]) for r in rows}
+rounds = list(dict.fromkeys(r["round"] for r in rows))
+pairs = [(a, b) for i, a in enumerate(runtimes) for b in runtimes[i + 1:]]
+if pairs:
+    print()
+    print("| Route | Ratio of req/s | per round | median |")
+    print("|---|---|---|---:|")
+    for route in routes:
+        for a, b in pairs:
+            ratios = [rps[(n, a, route)] / rps[(n, b, route)] for n in rounds if (n, a, route) in rps and (n, b, route) in rps]
+            if ratios:
+                print(f"| `{route}` | {a} ÷ {b} | {', '.join(f'{x:.2f}×' for x in ratios)} | {statistics.median(ratios):.2f}× |")
+PY
+
+echo
+echo "PHP settings read from a live worker of each runtime"
+python3 - "$work/settings" "${runtimes[@]}" <<'PY'
+import json, os, sys
+keys = ["php", "sapi", "opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size", "extensions"]
+data = {r: json.load(open(os.path.join(sys.argv[1], r + ".json"))) for r in sys.argv[2:]}
+print("| Setting | " + " | ".join(data) + " |")
+print("|---|" + "---|" * len(data))
+for k in keys:
+    print(f"| `{k}` | " + " | ".join(str(d[k]).lower() if isinstance(d[k], bool) else str(d[k]) for d in data.values()) + " |")
+PY
