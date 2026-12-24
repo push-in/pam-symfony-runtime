@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: PHP ${{ matrix.php }}, PAM ${{ matrix.pam }}, Symfony ${{ matrix.symfony }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # PHP runs Composer, the tools and vendor/bin/pam-symfony; the workers
+        # run on the PHP inside PAM. Oldest supported PHP, PAM and Symfony
+        # (7.4 LTS; Symfony 8 needs PHP 8.4), and the newest. The checksum is
+        # the pam-v<pam>-linux-x86_64.tar.gz.sha256 published with that
+        # release; bump both together.
+        include:
+          - php: '8.2'
+            pam: 2.2.28
+            sha256: d8c55005464301e153c43d6616d72f4dbe7c1a12324011175c35139a81fadfca
+            symfony: '7.4.*'
+          - php: '8.5'
+            pam: 2.2.43
+            sha256: ec0db4eeadb8c03e7be236bff85ec324d6fecf722ffe8e166c3d17ca5e77f8bf
+            symfony: '^8.2'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite
+          coverage: none
+          tools: composer:v2
+
+      - name: Install PAM ${{ matrix.pam }}
+        env:
+          PAM_VERSION: ${{ matrix.pam }}
+          PAM_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          name="pam-v${PAM_VERSION}-linux-x86_64"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$name.tar.gz" \
+            "https://github.com/push-in/pam/releases/download/v${PAM_VERSION}/$name.tar.gz"
+          echo "${PAM_SHA256}  $name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$name.tar.gz"
+          # PAM_BINARY rather than PATH: PAM ships its own php, which must not
+          # shadow the PHP under test
+          echo "PAM_BINARY=$RUNNER_TEMP/$name/bin/pam" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/$name/bin/pam" --version
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Install dependencies
+        run: composer update --no-interaction --no-progress --prefer-dist
+
+      - name: Fetch the PAM runtime source
+        env:
+          PAM_RUNTIME_REF: v${{ matrix.pam }}
+        run: tests/tools/fetch-pam-runtime.sh
+
+      - name: PHPStan
+        run: composer analyse
+
+      - name: PHPUnit
+        run: vendor/bin/phpunit --fail-on-skipped
+
+      - name: End to end
+        env:
+          SYMFONY_SKELETON: ${{ matrix.symfony }}
+        run: tests/tools/e2e.sh "$SYMFONY_SKELETON"
+
+      # the layout used while developing the package: a symlinked path
+      # repository, where PAM preloads the package's own autoloader
+      - name: End to end, symlinked path repository
+        env:
+          SYMFONY_SKELETON: ${{ matrix.symfony }}
+          PAM_SYMFONY_E2E_SYMLINK: '1'
+        run: tests/tools/e2e.sh "$SYMFONY_SKELETON"
