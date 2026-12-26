@@ -19,19 +19,20 @@
 			log_errors 1
 			expose_php 0
 		}
-		worker {
-			file @APP@/public/index.php
-			num @WORKERS@
-		}
 	}
 }
 
-# every route is the application's: no file-system lookup before PHP, as
-# FrankenPHP's performance guide recommends (docs/performance.md)
+# every route is the application's: the worker inside php_server with `match *`
+# sends every request straight to it, with no file-system lookup before PHP
+# ("send all requests directly to the worker", FrankenPHP's docs/performance.md)
 http://127.0.0.1:@PORT@ {
 	root * @APP@/public
 	php_server {
 		file_server off
-		try_files index.php
+		worker {
+			file @APP@/public/index.php
+			num @WORKERS@
+			match *
+		}
 	}
 }
