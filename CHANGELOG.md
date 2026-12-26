@@ -2,6 +2,18 @@
 
 All notable changes to pam-symfony-runtime will be documented here.
 
+## Unreleased
+
+### Changed
+
+- Benchmark: FrankenPHP now runs the worker inside `php_server` with
+  `match *` and the file server off (`benchmarks/conf/Caddyfile`), the setup
+  FrankenPHP's performance docs show for an app served by one worker script.
+  The previous `try_files index.php` setup opened the script file on every
+  request. README and `benchmarks/README.md` carry the new run
+  (20261226T163446Z): pam-symfony-runtime ÷ FrankenPHP is 1.36× to 2.22×
+  round by round (medians 1.68× to 1.84×), down from 1.5× to 2.5×.
+
 ## 0.1.0 - 2026-12-24
 
 ### Added
