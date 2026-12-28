@@ -170,12 +170,15 @@ runner of `symfony/runtime` needs for the same reason). With older releases,
 
 On one laptop CPU, with 4 workers, the same Symfony 8.2 application and
 `vendor/` and the same OPcache and JIT settings (read from a live worker of
-each server), pam-symfony-runtime served 1.7× to 1.8× the requests per second
-of FrankenPHP's worker mode (set up as its performance docs advise for a
-worker-only app: the worker inside `php_server` with `match *`) and 6.1× to
-9.7× those of nginx + PHP-FPM (medians of 5 rounds, three routes), with the
-lowest p99 latency of the three on every route. It used about 63 MiB, against
-27 MiB for PHP-FPM and nginx and 150 MiB for FrankenPHP. Method, raw results, each round's ratios, what was ruled out
+each server), pam-symfony-runtime served 1.76× the requests per second of
+FrankenPHP's worker mode on a plain JSON route, 1.36× on a Doctrine ORM read
+from SQLite and 1.34× on a route that reads and writes the session (medians of
+5 rounds; set up as FrankenPHP's performance docs advise for a worker-only app:
+the worker inside `php_server` with `match *`), and 3.7× to 9.6× those of
+nginx + PHP-FPM, with the lowest p99 latency of the three on every route. It
+used 62 to 74 MiB, against 29 to 38 MiB for PHP-FPM and nginx and 144 to
+158 MiB for FrankenPHP. FrankenPHP's static build runs PHP 8.6.1, the other two
+PHP 8.5.14. Method, raw results, each round's ratios, what was ruled out
 and the script are in [`benchmarks/`](benchmarks).
 
 ## Writing code that runs in a worker

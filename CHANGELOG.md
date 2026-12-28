@@ -13,6 +13,14 @@ All notable changes to pam-symfony-runtime will be documented here.
   request. README and `benchmarks/README.md` carry the new run
   (20261226T163446Z): pam-symfony-runtime ÷ FrankenPHP is 1.36× to 2.22×
   round by round (medians 1.68× to 1.84×), down from 1.5× to 2.5×.
+- Benchmark: the default routes are now `/`, `/db?page=3` (Doctrine ORM on
+  SQLite) and `/session` (a session read and written per request, with
+  cookies opened and checked before timing); `ROUTES` picks others. The run
+  records the load average at every server start, the memory per worker and
+  the FrankenPHP binary's sha256, says when the runtimes' PHP versions
+  differ, and does 5 rounds by default. PHP-FPM loads shared extensions from
+  `PHP_FPM_EXTENSIONS`. Run 20261228T224644Z: pam-symfony-runtime ÷
+  FrankenPHP is 1.76×, 1.36× and 1.34× on the medians of the three routes.
 
 ## 0.1.0 - 2026-12-24
 
