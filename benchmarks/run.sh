@@ -15,6 +15,10 @@
 #   ROUTES='/ /db?page=3 /session'   (any route of app/src/Controller/BenchController.php)
 #   SERVER_CPUS=0-3 CLIENT_CPUS=4-5   (taskset lists; server and wrk never share a core)
 #   SKELETON=8.2.* PORT=18451 RESULTS=benchmarks/results
+#   SYMFONY_RUNTIME_SRC=   (a symfony/runtime checkout, e.g. src/Symfony/Component/Runtime of a
+#                           symfony/symfony branch: it replaces vendor/symfony/runtime for every
+#                           runtime, and adds "pam-runner", `pam start public/index.php`)
+#   PAM_RUNNER_BIN=$PAM_BIN   (the pam that runs pam-runner)
 #
 # Rounds go runtime after runtime (A B C, A B C, ...) so that a slow moment of
 # the machine does not land on one runtime only; the tables show the median.
@@ -34,6 +38,8 @@ PHP_FPM_BIN=${PHP_FPM_BIN:-}
 NGINX_BIN=${NGINX_BIN:-}
 WRK_BIN=${WRK_BIN:-wrk}
 PHP_BIN=${PHP_BIN:-php}
+PAM_RUNNER_BIN=${PAM_RUNNER_BIN:-$PAM_BIN}
+SYMFONY_RUNTIME_SRC=${SYMFONY_RUNTIME_SRC:-}
 SKELETON=${SKELETON:-8.2.*}
 WORKERS=${WORKERS:-4}
 CONNECTIONS=${CONNECTIONS:-64}
@@ -121,6 +127,14 @@ start_pam() {
     server=$!
 }
 
+# symfony/runtime's own runner for PAM (PAM_WORKER, set by pam start), with the
+# front controller as it is: no package of PAM's in the request path
+start_pam-runner() {
+    (cd "$work/app" && exec taskset -c "$SERVER_CPUS" "$PAM_RUNNER_BIN" start public/index.php \
+        --workers "$WORKERS" --listen "127.0.0.1:$PORT") > "$work/run/pam-runner.log" 2>&1 &
+    server=$!
+}
+
 start_frankenphp() {
     render "$bench/conf/Caddyfile" "$work/run/Caddyfile"
     (cd "$work/app" && exec taskset -c "$SERVER_CPUS" "$FRANKENPHP_BIN" run \
@@ -141,7 +155,7 @@ start_fpm() {
     server=$!
 }
 
-for bin in PAM_BIN FRANKENPHP_BIN PHP_FPM_BIN NGINX_BIN WRK_BIN PHP_BIN; do
+for bin in PAM_BIN PAM_RUNNER_BIN FRANKENPHP_BIN PHP_FPM_BIN NGINX_BIN WRK_BIN PHP_BIN; do
     [ -z "${!bin}" ] || command -v "${!bin}" > /dev/null || {
         echo "run.sh: $bin=${!bin} is not an executable file or command" >&2
         exit 1
@@ -151,6 +165,10 @@ done
 # the /db route reads SQLite through Doctrine, and bin/console seeds the database
 "$PHP_BIN" -r 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);' || {
     echo "run.sh: PHP_BIN=$PHP_BIN has no pdo_sqlite, which bin/console needs to seed the database" >&2
+    exit 1
+}
+[ -z "$SYMFONY_RUNTIME_SRC" ] || [ -f "$SYMFONY_RUNTIME_SRC/Runner/PamWorkerRunner.php" ] || {
+    echo "run.sh: SYMFONY_RUNTIME_SRC=$SYMFONY_RUNTIME_SRC has no Runner/PamWorkerRunner.php" >&2
     exit 1
 }
 [ -n "$PHP_FPM_BIN" ] && [ -n "$NGINX_BIN" ] || echo "run.sh: PHP_FPM_BIN and NGINX_BIN are not both set, nginx + PHP-FPM is skipped" >&2
@@ -170,6 +188,12 @@ composer create-project --no-interaction --no-progress --quiet symfony/skeleton 
     composer require --no-interaction --no-progress --quiet doctrine/orm:^3.8 doctrine/doctrine-bundle:^3.4
     cp -R "$bench/app/." .
     # shellcheck disable=SC2016 # %kernel.project_dir% is Symfony's, not the shell's
+    if [ -n "$SYMFONY_RUNTIME_SRC" ]; then
+        # the same symfony/runtime code for every runtime, before the class map is built
+        rm -rf vendor/symfony/runtime
+        mkdir vendor/symfony/runtime
+        tar -C "$SYMFONY_RUNTIME_SRC" --exclude=./Tests -cf - . | tar -C vendor/symfony/runtime -xf -
+    fi
     echo 'DATABASE_URL="sqlite:///%kernel.project_dir%/var/bench.db"' > .env.local
     # what Symfony's deployment guide does: compiled .env, optimized autoloader, warm cache
     composer dump-env prod --quiet
@@ -179,6 +203,7 @@ composer create-project --no-interaction --no-progress --quiet symfony/skeleton 
 )
 
 runtimes=(pam)
+[ -z "$SYMFONY_RUNTIME_SRC" ] || runtimes+=(pam-runner)
 [ -z "$FRANKENPHP_BIN" ] || runtimes+=(frankenphp)
 [ -z "$PHP_FPM_BIN" ] || [ -z "$NGINX_BIN" ] || runtimes+=(fpm)
 
@@ -194,6 +219,8 @@ echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes,load1" > "$
     echo "server cpus: $SERVER_CPUS, wrk cpus: $CLIENT_CPUS"
     echo "workers: $WORKERS, wrk: -t$THREADS -c$CONNECTIONS -d$DURATION, warmup $WARMUP, rounds $ROUNDS"
     echo "pam: $("$PAM_BIN" --version)"
+    [ -z "$SYMFONY_RUNTIME_SRC" ] || echo "pam-runner: $("$PAM_RUNNER_BIN" --version)"
+    [ -z "$SYMFONY_RUNTIME_SRC" ] || echo "symfony/runtime replaced by: $(git -C "$SYMFONY_RUNTIME_SRC" log -1 --format='%H %s' 2>/dev/null || echo "$SYMFONY_RUNTIME_SRC")"
     [ -z "$FRANKENPHP_BIN" ] || echo "frankenphp: $("$FRANKENPHP_BIN" version), sha256 $(sha256sum "$(command -v "$FRANKENPHP_BIN")" | cut -d' ' -f1)"
     [ -z "$PHP_FPM_BIN" ] || echo "php-fpm: $("$PHP_FPM_BIN" -v | head -1), extensions loaded with -d: ${PHP_FPM_EXTENSIONS:-none}"
     [ -z "$NGINX_BIN" ] || echo "nginx: $("$NGINX_BIN" -v 2>&1)"
@@ -211,6 +238,16 @@ record_settings() {
         exit 1
     }
     echo "settings $1: $(cat "$file")" >> "$RESULTS/$stamp.env"
+    # the runner symfony/runtime picked must be the one the runtime is named for
+    local runner want
+    runner=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["runner"])' "$file")
+    case $1 in
+        pam) want=Runner ;;
+        pam-runner) want=PamWorkerRunner ;;
+        frankenphp) want=FrankenPhpWorkerRunner ;;
+        fpm) want=none ;;
+    esac
+    [ "$runner" = "$want" ] || { echo "run.sh: $1 serves with the runner '$runner', expected '$want'" >&2; exit 1; }
     python3 - "$work/settings/${runtimes[0]}.json" "$file" <<'PY' || exit 1
 import json, sys
 keys = ["opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size"]
@@ -357,7 +394,7 @@ echo
 echo "PHP settings read from a live worker of each runtime"
 python3 - "$work/settings" "${runtimes[@]}" <<'PY'
 import json, os, sys
-keys = ["php", "sapi", "opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size", "extensions"]
+keys = ["php", "sapi", "runner", "opcache", "jit", "jit_on", "jit_buffer_size", "validate_timestamps", "memory_limit", "realpath_cache_size", "extensions"]
 data = {r: json.load(open(os.path.join(sys.argv[1], r + ".json"))) for r in sys.argv[2:]}
 print("| Setting | " + " | ".join(data) + " |")
 print("|---|" + "---|" * len(data))
