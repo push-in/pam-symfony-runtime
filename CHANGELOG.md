@@ -22,6 +22,14 @@ All notable changes to pam-symfony-runtime will be documented here.
   `PHP_FPM_EXTENSIONS`. Run 20261228T224644Z: pam-symfony-runtime ÷
   FrankenPHP is 1.76×, 1.36× and 1.34× on the medians of the three routes.
 
+### Fixed
+
+- `Runtime::insidePam()` also recognises the `pam` SAPI, the name the HTTP
+  workers of `pam start` report after PAM 2.2.44. With the 0.1.0 check
+  (`embed` only), such a worker fell back to Symfony's default runner and
+  exited before it listened. `embed` (older PAM and `pam <script>`) still
+  counts.
+
 ## 0.1.0 - 2026-12-24
 
 ### Added

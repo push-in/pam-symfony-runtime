@@ -73,7 +73,19 @@ class Runtime extends SymfonyRuntime
      */
     public static function insidePam(): bool
     {
-        return \PHP_SAPI === 'embed' && class_exists(\Pam\Http\Server::class);
+        return self::isPamSapi(\PHP_SAPI) && class_exists(\Pam\Http\Server::class);
+    }
+
+    /**
+     * The SAPI names PAM runs PHP under: `pam` in the HTTP workers of
+     * `pam start` (PAM after 2.2.44), `embed` in older releases and in
+     * `pam <script>`.
+     *
+     * @internal
+     */
+    public static function isPamSapi(string $sapi): bool
+    {
+        return 'pam' === $sapi || 'embed' === $sapi;
     }
 
     private static function host(mixed $host): string

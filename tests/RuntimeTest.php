@@ -25,6 +25,24 @@ final class RuntimeTest extends TestCase
         self::assertInstanceOf(ResponseRunner::class, $runtime->getRunner(new Response()));
     }
 
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function sapis(): iterable
+    {
+        yield 'pam start worker' => ['pam', true];
+        yield 'pam <script> and PAM up to 2.2.44' => ['embed', true];
+        yield 'cli' => ['cli', false];
+        yield 'php-fpm' => ['fpm-fcgi', false];
+        yield 'frankenphp' => ['frankenphp', false];
+    }
+
+    #[DataProvider('sapis')]
+    public function testPamIsRecognisedByItsSapiNames(string $sapi, bool $pam): void
+    {
+        self::assertSame($pam, Runtime::isPamSapi($sapi));
+    }
+
     public function testHostAndPortComeFromTheEnvironment(): void
     {
         $_SERVER['PAM_HOST'] = '0.0.0.0';
