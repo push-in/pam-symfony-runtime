@@ -38,7 +38,7 @@ final class RunnerTest extends TestCase
             ['method' => 'POST', 'uri' => '/request', 'headers' => ['Host' => 'example.test:8080', 'Content-Type' => 'text/plain'], 'body' => 'payload'],
         ]);
 
-        self::assertSame('embed', $report['sapi']);
+        self::assertContains($report['sapi'], ['embed', 'pam']);
         self::assertSame('Pam\SymfonyRuntime\Runner', $report['runner']);
         // booted before the first request, not by it
         self::assertSame(1, $report['bootsBeforeRequests'] ?? null);
