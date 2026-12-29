@@ -2,6 +2,8 @@
 
 namespace App\Controller;
 
+use App\Entity\Post;
+use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -80,5 +82,37 @@ final class BenchController
         }
 
         return new JsonResponse(['page' => $page, 'data' => $posts]);
+    }
+
+    /** A page of 20 rows read from SQLite through a Doctrine ORM repository. */
+    #[Route('/db')]
+    public function db(Request $request, EntityManagerInterface $em): JsonResponse
+    {
+        $page = max(1, $request->query->getInt('page'));
+        $posts = $em->getRepository(Post::class)->findBy([], ['id' => 'ASC'], 20, ($page - 1) * 20);
+
+        return new JsonResponse([
+            'page' => $page,
+            'data' => array_map(static fn (Post $post): array => [
+                'id' => $post->id,
+                'title' => $post->title,
+                'slug' => $post->slug,
+                'score' => $post->score,
+            ], $posts),
+        ]);
+    }
+
+    /**
+     * Reads and writes the session the request's cookie names. run.sh opens the
+     * sessions before timing, so every timed request is a returning visitor.
+     */
+    #[Route('/session')]
+    public function session(Request $request): JsonResponse
+    {
+        $session = $request->getSession();
+        $visits = $session->get('visits', 0) + 1;
+        $session->set('visits', $visits);
+
+        return new JsonResponse(['user' => 'bench', 'returning' => $visits > 1]);
     }
 }

@@ -10,7 +10,9 @@
 # Each runtime that has a binary takes part; a binary that is set but cannot be
 # run stops the script before anything starts. Environment, with defaults:
 #   PAM_BIN=pam  FRANKENPHP_BIN=  PHP_FPM_BIN=  NGINX_BIN=  WRK_BIN=wrk  PHP_BIN=php
-#   WORKERS=4 CONNECTIONS=64 THREADS=2 DURATION=20s WARMUP=5s ROUNDS=3
+#   PHP_FPM_EXTENSIONS=   (shared extensions PHP-FPM loads with -d extension=, e.g. "pdo pdo_sqlite")
+#   WORKERS=4 CONNECTIONS=64 THREADS=2 DURATION=20s WARMUP=5s ROUNDS=5 SESSIONS=256
+#   ROUTES='/ /db?page=3 /session'   (any route of app/src/Controller/BenchController.php)
 #   SERVER_CPUS=0-3 CLIENT_CPUS=4-5   (taskset lists; server and wrk never share a core)
 #   SKELETON=8.2.* PORT=18451 RESULTS=benchmarks/results
 #
@@ -38,13 +40,16 @@ CONNECTIONS=${CONNECTIONS:-64}
 THREADS=${THREADS:-2}
 DURATION=${DURATION:-20s}
 WARMUP=${WARMUP:-5s}
-ROUNDS=${ROUNDS:-3}
+ROUNDS=${ROUNDS:-5}
+SESSIONS=${SESSIONS:-256}
+PHP_FPM_EXTENSIONS=${PHP_FPM_EXTENSIONS:-}
+ROUTES=${ROUTES:-/ /db?page=3 /session}
 SERVER_CPUS=${SERVER_CPUS:-0-3}
 CLIENT_CPUS=${CLIENT_CPUS:-4-5}
 PORT=${PORT:-18451}
 RESULTS=${RESULTS:-$bench/results}
 
-routes=('/' '/users/42?fields=name,email' '/posts?page=3')
+read -ra routes <<< "$ROUTES"
 work=$(mktemp -d)
 server=
 
@@ -126,8 +131,10 @@ start_frankenphp() {
 start_fpm() {
     render "$bench/conf/php-fpm.conf" "$work/run/php-fpm.conf"
     render "$bench/conf/nginx.conf" "$work/run/nginx.conf"
+    local ext args=()
+    for ext in $PHP_FPM_EXTENSIONS; do args+=(-d "extension=$ext"); done
     taskset -c "$SERVER_CPUS" "$PHP_FPM_BIN" --nodaemonize --fpm-config "$work/run/php-fpm.conf" \
-        -c "$bench/conf/php.ini" > "$work/run/fpm.log" 2>&1 &
+        -c "$bench/conf/php.ini" "${args[@]}" > "$work/run/fpm.log" 2>&1 &
     echo $! > "$work/run/fpm.pid"
     for _ in $(seq 1 100); do [ -S "$work/run/php-fpm.sock" ] && break; sleep 0.1; done
     taskset -c "$SERVER_CPUS" "$NGINX_BIN" -c "$work/run/nginx.conf" -p "$work/run" > "$work/run/fpm-nginx.log" 2>&1 &
@@ -141,6 +148,11 @@ for bin in PAM_BIN FRANKENPHP_BIN PHP_FPM_BIN NGINX_BIN WRK_BIN PHP_BIN; do
     }
 done
 [ -n "$FRANKENPHP_BIN" ] || echo "run.sh: FRANKENPHP_BIN is not set, FrankenPHP is skipped" >&2
+# the /db route reads SQLite through Doctrine, and bin/console seeds the database
+"$PHP_BIN" -r 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);' || {
+    echo "run.sh: PHP_BIN=$PHP_BIN has no pdo_sqlite, which bin/console needs to seed the database" >&2
+    exit 1
+}
 [ -n "$PHP_FPM_BIN" ] && [ -n "$NGINX_BIN" ] || echo "run.sh: PHP_FPM_BIN and NGINX_BIN are not both set, nginx + PHP-FPM is skipped" >&2
 
 # symfony/skeleton in production mode, with pam-symfony-runtime installed the
@@ -154,11 +166,16 @@ composer create-project --no-interaction --no-progress --quiet symfony/skeleton 
     composer config repositories.pam-symfony-runtime \
         "{\"type\": \"path\", \"url\": \"$work/pam-symfony-runtime\", \"options\": {\"symlink\": false, \"versions\": {\"pushinbr/pam-symfony-runtime\": \"0.1.0\"}}}"
     composer require --no-interaction --no-progress --quiet pushinbr/pam-symfony-runtime:0.1.0
+    # the ORM as an application installs it, with the recipe's config/packages/doctrine.yaml
+    composer require --no-interaction --no-progress --quiet doctrine/orm:^3.8 doctrine/doctrine-bundle:^3.4
     cp -R "$bench/app/." .
+    # shellcheck disable=SC2016 # %kernel.project_dir% is Symfony's, not the shell's
+    echo 'DATABASE_URL="sqlite:///%kernel.project_dir%/var/bench.db"' > .env.local
     # what Symfony's deployment guide does: compiled .env, optimized autoloader, warm cache
     composer dump-env prod --quiet
     composer dump-autoload --no-interaction --quiet --no-dev --classmap-authoritative
     "$PHP_BIN" bin/console cache:clear --quiet
+    "$PHP_BIN" bin/console app:bench-seed --quiet
 )
 
 runtimes=(pam)
@@ -167,7 +184,7 @@ runtimes=(pam)
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 csv="$RESULTS/$stamp.csv"
-echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes" > "$csv"
+echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes,load1" > "$csv"
 
 {
     echo "date: $(date -u +%FT%TZ)"
@@ -177,10 +194,11 @@ echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes" > "$csv"
     echo "server cpus: $SERVER_CPUS, wrk cpus: $CLIENT_CPUS"
     echo "workers: $WORKERS, wrk: -t$THREADS -c$CONNECTIONS -d$DURATION, warmup $WARMUP, rounds $ROUNDS"
     echo "pam: $("$PAM_BIN" --version)"
-    [ -z "$FRANKENPHP_BIN" ] || echo "frankenphp: $("$FRANKENPHP_BIN" version)"
-    [ -z "$PHP_FPM_BIN" ] || echo "php-fpm: $("$PHP_FPM_BIN" -v | head -1)"
+    [ -z "$FRANKENPHP_BIN" ] || echo "frankenphp: $("$FRANKENPHP_BIN" version), sha256 $(sha256sum "$(command -v "$FRANKENPHP_BIN")" | cut -d' ' -f1)"
+    [ -z "$PHP_FPM_BIN" ] || echo "php-fpm: $("$PHP_FPM_BIN" -v | head -1), extensions loaded with -d: ${PHP_FPM_EXTENSIONS:-none}"
     [ -z "$NGINX_BIN" ] || echo "nginx: $("$NGINX_BIN" -v 2>&1)"
     echo "wrk: $("$WRK_BIN" -v 2>&1 | head -1)"
+    echo "doctrine: orm $(cd "$work/app" && composer show doctrine/orm | sed -n 's/^versions : \* //p'), dbal $(cd "$work/app" && composer show doctrine/dbal | sed -n 's/^versions : \* //p'), doctrine-bundle $(cd "$work/app" && composer show doctrine/doctrine-bundle | sed -n 's/^versions : \* //p')"
     echo "symfony: http-kernel $(cd "$work/app" && composer show symfony/http-kernel | sed -n 's/^versions : \* //p'), runtime $(cd "$work/app" && composer show symfony/runtime | sed -n 's/^versions : \* //p')"
 } | tee "$RESULTS/$stamp.env"
 
@@ -205,6 +223,27 @@ if diff:
 PY
 }
 
+# opens SESSIONS sessions on the running server and keeps their cookies for
+# conf/sessions.lua; a second request with one of them must find the session
+open_sessions() {
+    local _ cookie
+    : > "$work/run/cookies"
+    for _ in $(seq 1 "$SESSIONS"); do
+        cookie=$(curl -fsS -D - -o /dev/null "http://127.0.0.1:$PORT/session" | tr -d '\r' \
+            | sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p' | head -1)
+        [ -n "$cookie" ] || { echo "run.sh: $1 answered /session without a session cookie" >&2; exit 1; }
+        echo "$cookie" >> "$work/run/cookies"
+    done
+    [ "$(sort -u "$work/run/cookies" | wc -l)" = "$SESSIONS" ] || {
+        echo "run.sh: $1 handed out the same session cookie twice" >&2
+        exit 1
+    }
+    [ "$(curl -fsS -H "Cookie: $(tail -1 "$work/run/cookies")" "http://127.0.0.1:$PORT/session")" = '{"user":"bench","returning":true}' ] || {
+        echo "run.sh: $1 did not find the session of its own cookie" >&2
+        exit 1
+    }
+}
+
 # wrk's --latency figure, in milliseconds
 to_ms() {
     awk -v v="$1" 'BEGIN {
@@ -214,9 +253,13 @@ to_ms() {
     }'
 }
 
+# read by conf/sessions.lua inside wrk
+export BENCH_COOKIES="$work/run/cookies" BENCH_THREADS="$THREADS"
+
 for round in $(seq 1 "$ROUNDS"); do
     for runtime in "${runtimes[@]}"; do
         port_busy && { echo "run.sh: port $PORT is taken before $runtime starts" >&2; exit 1; }
+        load=$(cut -d' ' -f1 /proc/loadavg)
         "start_$runtime"
         wait_ready "$runtime"
         # the long-running modes boot the kernel once per worker; PHP-FPM boots it per request
@@ -227,11 +270,15 @@ for round in $(seq 1 "$ROUNDS"); do
         pids=("$server")
         [ "$runtime" != fpm ] || pids+=("$(cat "$work/run/fpm.pid")")
         [ "$round" != 1 ] || record_settings "$runtime"
+        [[ " ${routes[*]} " != *" /session "* ]] || open_sessions "$runtime"
 
         for route in "${routes[@]}"; do
             url="http://127.0.0.1:$PORT$route"
             # a misrouted server answers fast too: check the answer before timing it
-            check=$(curl -s -o "$work/run/body" -w '%{http_code} %{content_type}' "$url")
+            # /session is timed with the sessions open_sessions opened, so it is checked with one of them
+            cookie=()
+            [ "$route" != /session ] || cookie=(-H "Cookie: $(head -1 "$work/run/cookies")")
+            check=$(curl -s "${cookie[@]}" -o "$work/run/body" -w '%{http_code} %{content_type}' "$url")
             if [[ "$check" != "200 application/json"* ]] || ! grep -q '"' "$work/run/body"; then
                 echo "run.sh: $runtime answered $route with '$check': $(head -c 300 "$work/run/body")" >&2
                 exit 1
@@ -244,15 +291,17 @@ for round in $(seq 1 "$ROUNDS"); do
                 echo "run.sh: $runtime answered $route with another body than ${runtimes[0]}: $(head -c 300 "$work/run/body")" >&2
                 exit 1
             fi
-            taskset -c "$CLIENT_CPUS" "$WRK_BIN" -t"$THREADS" -c"$CONNECTIONS" -d"$WARMUP" "$url" > /dev/null
-            out=$(taskset -c "$CLIENT_CPUS" "$WRK_BIN" -t"$THREADS" -c"$CONNECTIONS" -d"$DURATION" --latency "$url")
+            script=()
+            [ "$route" != /session ] || script=(-s "$bench/conf/sessions.lua")
+            taskset -c "$CLIENT_CPUS" "$WRK_BIN" -t"$THREADS" -c"$CONNECTIONS" -d"$WARMUP" "${script[@]}" "$url" > /dev/null
+            out=$(taskset -c "$CLIENT_CPUS" "$WRK_BIN" -t"$THREADS" -c"$CONNECTIONS" -d"$DURATION" --latency "${script[@]}" "$url")
             rps=$(awk '/^Requests\/sec:/ {print $2}' <<< "$out")
             p50=$(to_ms "$(awk '$1 == "50%" {print $2}' <<< "$out")")
             p99=$(to_ms "$(awk '$1 == "99%" {print $2}' <<< "$out")")
             errors=$(awk '/Non-2xx|Socket errors/ {s = s $0 "; "} END {print s}' <<< "$out" | tr ',' ' ')
             pss=$(pss_mib "${pids[@]}")
             procs=$(for root in "${pids[@]}"; do tree "$root"; done | sort -u | wc -l)
-            echo "$round,$runtime,\"$route\",$rps,$p50,$p99,${errors:-0},$pss,$procs" | tee -a "$csv"
+            echo "$round,$runtime,\"$route\",$rps,$p50,$p99,${errors:-0},$pss,$procs,$load" | tee -a "$csv"
         done
         stop_server
     done
@@ -260,19 +309,20 @@ done
 
 echo
 echo "medians of $ROUNDS rounds ($csv)"
-python3 - "$csv" <<'PY'
+python3 - "$csv" "$WORKERS" <<'PY'
 import csv, statistics, sys
+workers = int(sys.argv[2])
 rows = list(csv.DictReader(open(sys.argv[1])))
 cells = {}
 for r in rows:
     cells.setdefault((r["route"], r["runtime"]), []).append(r)
-print("| Route | Runtime | req/s (median) | req/s (min–max) | p50 ms | p99 ms | memory MiB (PSS) | processes | errors |")
-print("|---|---|---:|---:|---:|---:|---:|---:|---|")
+print("| Route | Runtime | req/s (median) | req/s (min–max) | p50 ms | p99 ms | memory MiB (PSS) | per worker MiB | processes | errors |")
+print("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
 for (route, runtime), rs in cells.items():
     med = lambda k: statistics.median(float(x[k]) for x in rs)
     rps = [float(x["rps"]) for x in rs]
     errors = sorted({x["errors"] for x in rs} - {"0"})
-    print(f"| `{route}` | {runtime} | {med('rps'):,.0f} | {min(rps):,.0f}–{max(rps):,.0f} | {med('p50_ms'):.2f} | {med('p99_ms'):.2f} | {med('pss_mib'):.1f} | {rs[0]['processes']} | {'; '.join(errors) or 'none'} |")
+    print(f"| `{route}` | {runtime} | {med('rps'):,.0f} | {min(rps):,.0f}–{max(rps):,.0f} | {med('p50_ms'):.2f} | {med('p99_ms'):.2f} | {med('pss_mib'):.1f} | {med('pss_mib') / workers:.1f} | {rs[0]['processes']} | {'; '.join(errors) or 'none'} |")
 
 # req/s of one runtime over another's in the same round: the machine's slow
 # moments hit both sides of a ratio
@@ -290,6 +340,17 @@ if pairs:
             ratios = [rps[(n, a, route)] / rps[(n, b, route)] for n in rounds if (n, a, route) in rps and (n, b, route) in rps]
             if ratios:
                 print(f"| `{route}` | {a} ÷ {b} | {', '.join(f'{x:.2f}×' for x in ratios)} | {statistics.median(ratios):.2f}× |")
+
+# the load average of the machine when each server started, round by round
+print()
+print("| Runtime | load average (1 min) when the server started, per round |")
+print("|---|---|")
+for runtime in runtimes:
+    loads = {}
+    for r in rows:
+        if r["runtime"] == runtime:
+            loads.setdefault(r["round"], r["load1"])
+    print(f"| {runtime} | {', '.join(loads.values())} |")
 PY
 
 echo
@@ -302,4 +363,8 @@ print("| Setting | " + " | ".join(data) + " |")
 print("|---|" + "---|" * len(data))
 for k in keys:
     print(f"| `{k}` | " + " | ".join(str(d[k]).lower() if isinstance(d[k], bool) else str(d[k]) for d in data.values()) + " |")
+versions = {d["php"] for d in data.values()}
+if len(versions) > 1:
+    print()
+    print("The runtimes run different PHP versions: " + ", ".join(f"{r} {d['php']}" for r, d in data.items()) + ".")
 PY
