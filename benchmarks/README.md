@@ -17,8 +17,9 @@ The routes, each answering JSON:
 | pam-symfony-runtime | `pam vendor/bin/pam-symfony start --workers 4`, PAM's own PHP 8.5 |
 | FrankenPHP | worker mode with `public/index.php` as the worker script, 4 workers and 4 threads, inside `php_server` with `match *` and the file server off ([`conf/Caddyfile`](conf/Caddyfile)), so every request goes straight to the worker without a file lookup, as in the worker example of FrankenPHP's [performance docs](https://frankenphp.dev/docs/performance/). `symfony/runtime` picks its own `FrankenPhpWorkerRunner`, with its defaults: the kernel is not reset between requests, and the worker script restarts every 500 requests (`FRANKENPHP_LOOP_MAX`) |
 | nginx + PHP-FPM | `public/index.php`, `pm = static` with 4 children over a Unix socket ([`conf/`](conf)), PHP 8.5 built from php.net, with `pdo` and `pdo_sqlite` loaded as shared extensions (`PHP_FPM_EXTENSIONS`) |
+| pam-runner (optional) | `pam start public/index.php --workers 4 --listen 127.0.0.1:PORT` with the front controller unchanged, served by `symfony/runtime`'s own `PamWorkerRunner` from a `symfony/runtime` checkout (`SYMFONY_RUNTIME_SRC`): no package of PAM's in the request path |
 
-All of them run the same `vendor/` and the same compiled container. Before timing, the script asks each runtime for `APP_RUNTIME_MODE` (`/mode`): the two worker modes must answer `web=1&worker=1`, PHP-FPM nothing.
+All of them run the same `vendor/` and the same compiled container. With `SYMFONY_RUNTIME_SRC`, the checkout replaces `vendor/symfony/runtime` before the class map is built, for every runtime: FrankenPHP then runs that checkout's `FrankenPhpWorkerRunner` too, and `PAM_RUNNER_BIN` picks the `pam` binary of pam-runner (`PAM_BIN` by default). Before timing, the script asks each runtime for `APP_RUNTIME_MODE` (`/mode`): the worker modes must answer `web=1&worker=1`, PHP-FPM nothing.
 
 PHP-FPM and FrankenPHP get the PHP settings a `pam start` worker runs with ([`conf/php.ini`](conf/php.ini), and `php_ini` in the Caddyfile): OPcache with the tracing JIT and no timestamp checks, as `pam start` sets for its workers.
 
@@ -32,7 +33,7 @@ The SQLite database is created and filled once, before any server starts (`bin/c
 - Before timing `/session`, the script opens `SESSIONS` sessions (256) on the running server, checks that every cookie is different and that a second request with one of them finds its session. wrk then sends those cookies ([`conf/sessions.lua`](conf/sessions.lua)): each of its threads goes round its own share of them, so every timed request reads and writes an existing session, and two requests rarely wait for the same session's lock.
 - Each route gets 5 s of warm-up, then `wrk -t2 -c64 -d20s --latency`.
 - Before timing a route, the script checks that it answers `200` with `application/json`, and the same bytes as the first runtime. A misrouted server answers fast too.
-- Before timing, the script reads the PHP settings of a live worker of each runtime from the app's `/settings` route, which is never timed (PHP version, SAPI, OPcache, JIT mode and buffer, timestamp checks, `memory_limit`, `realpath_cache_size`, number of extensions). It writes them to the run's `.env` file, prints them as a table and stops if the OPcache and JIT settings of a runtime differ from the first one's.
+- Before timing, the script reads the PHP settings of a live worker of each runtime from the app's `/settings` route, which is never timed (PHP version, SAPI, the `symfony/runtime` runner serving the worker, OPcache, JIT mode and buffer, timestamp checks, `memory_limit`, `realpath_cache_size`, number of extensions). It stops if the runner is not the one the runtime is named for (`Runner` for pam-symfony-runtime, `PamWorkerRunner`, `FrankenPhpWorkerRunner`, none under PHP-FPM). It writes them to the run's `.env` file, prints them as a table and stops if the OPcache and JIT settings of a runtime differ from the first one's.
 - Memory is the PSS (proportional set size) of every process the server runs, read right after each route. Pages that workers share are counted once. The "per worker" column divides it by the number of workers; it includes what the server runs besides the workers (PAM's master and front, nginx and the FPM master), and FrankenPHP is one process whose 4 workers are threads.
 - The load average of the machine (1 minute) is read when each server starts, and kept in the CSV (`load1`) and in a table of its own.
 - Rounds alternate the runtimes (A B C, A B C, ...) so that a busy moment of the machine does not land on one of them only. The first table shows the median of the rounds (`ROUNDS`, 5 by default); the second, each round's ratio of requests per second between two runtimes.
@@ -43,6 +44,8 @@ Rerun it:
 PHP_FPM_BIN=/path/to/php-fpm PHP_FPM_EXTENSIONS="pdo pdo_sqlite" NGINX_BIN=/path/to/nginx \
     FRANKENPHP_BIN=/path/to/frankenphp benchmarks/run.sh
 ```
+
+Add `SYMFONY_RUNTIME_SRC=/path/to/symfony/src/Symfony/Component/Runtime` (and `PAM_RUNNER_BIN` if that runner needs another `pam`) for pam-runner.
 
 `PHP_BIN` (default `php`) runs `bin/console` to warm the cache and seed the database, so it needs `pdo_sqlite`. A runtime whose binary is not set is skipped, with a line saying so; a binary that is set but cannot be run stops the script. `benchmarks/results/` keeps the raw CSV and the machine details of every run.
 
