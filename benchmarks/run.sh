@@ -19,6 +19,10 @@
 #                           symfony/symfony branch: it replaces vendor/symfony/runtime for every
 #                           runtime, and adds "pam-runner", `pam start public/index.php`)
 #   PAM_RUNNER_BIN=$PAM_BIN   (the pam that runs pam-runner)
+#   LOAD_MAX=   (e.g. 12: a server run whose 1-minute load average is above it when the
+#               server starts or after it stops is kept in the CSV as kept=no, left out of
+#               the tables and run again, up to LOAD_RETRIES=5 times; before each attempt the
+#               script waits up to LOAD_WAIT=600 seconds for the load to come down)
 #
 # Rounds go runtime after runtime (A B C, A B C, ...) so that a slow moment of
 # the machine does not land on one runtime only; the tables show the median.
@@ -50,6 +54,9 @@ ROUNDS=${ROUNDS:-5}
 SESSIONS=${SESSIONS:-256}
 PHP_FPM_EXTENSIONS=${PHP_FPM_EXTENSIONS:-}
 ROUTES=${ROUTES:-/ /db?page=3 /session}
+LOAD_MAX=${LOAD_MAX:-}
+LOAD_RETRIES=${LOAD_RETRIES:-5}
+LOAD_WAIT=${LOAD_WAIT:-600}
 SERVER_CPUS=${SERVER_CPUS:-0-3}
 CLIENT_CPUS=${CLIENT_CPUS:-4-5}
 PORT=${PORT:-18451}
@@ -209,13 +216,14 @@ runtimes=(pam)
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 csv="$RESULTS/$stamp.csv"
-echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes,load1" > "$csv"
+echo "round,runtime,route,rps,p50_ms,p99_ms,errors,pss_mib,processes,load1,load1_end,kept" > "$csv"
 
 {
     echo "date: $(date -u +%FT%TZ)"
     echo "cpu: $(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -1), $(nproc) threads"
     echo "kernel: $(uname -r)"
     echo "load before: $(cut -d' ' -f1-3 /proc/loadavg)"
+    echo "load limit per server run: ${LOAD_MAX:-none}${LOAD_MAX:+ (start and end, up to $LOAD_RETRIES attempts)}"
     echo "server cpus: $SERVER_CPUS, wrk cpus: $CLIENT_CPUS"
     echo "workers: $WORKERS, wrk: -t$THREADS -c$CONNECTIONS -d$DURATION, warmup $WARMUP, rounds $ROUNDS"
     echo "pam: $("$PAM_BIN" --version)"
@@ -293,10 +301,21 @@ to_ms() {
 # read by conf/sessions.lua inside wrk
 export BENCH_COOKIES="$work/run/cookies" BENCH_THREADS="$THREADS"
 
+# true when LOAD_MAX is set and the 1-minute load average is above it
+over_load() {
+    [ -n "$LOAD_MAX" ] && awk -v l="$1" -v m="$LOAD_MAX" 'BEGIN { exit !(l > m) }'
+}
+
 for round in $(seq 1 "$ROUNDS"); do
     for runtime in "${runtimes[@]}"; do
+      for attempt in $(seq 1 "$LOAD_RETRIES"); do
         port_busy && { echo "run.sh: port $PORT is taken before $runtime starts" >&2; exit 1; }
+        for _ in $(seq 1 $((LOAD_WAIT / 10))); do
+            over_load "$(cut -d' ' -f1 /proc/loadavg)" || break
+            sleep 10
+        done
         load=$(cut -d' ' -f1 /proc/loadavg)
+        run_rows=()
         "start_$runtime"
         wait_ready "$runtime"
         # the long-running modes boot the kernel once per worker; PHP-FPM boots it per request
@@ -338,9 +357,18 @@ for round in $(seq 1 "$ROUNDS"); do
             errors=$(awk '/Non-2xx|Socket errors/ {s = s $0 "; "} END {print s}' <<< "$out" | tr ',' ' ')
             pss=$(pss_mib "${pids[@]}")
             procs=$(for root in "${pids[@]}"; do tree "$root"; done | sort -u | wc -l)
-            echo "$round,$runtime,\"$route\",$rps,$p50,$p99,${errors:-0},$pss,$procs,$load" | tee -a "$csv"
+            run_rows+=("$round,$runtime,\"$route\",$rps,$p50,$p99,${errors:-0},$pss,$procs,$load")
+            echo "${run_rows[-1]}"
         done
         stop_server
+        load_end=$(cut -d' ' -f1 /proc/loadavg)
+        kept=yes
+        ! over_load "$load" && ! over_load "$load_end" || kept=no
+        for row in "${run_rows[@]}"; do echo "$row,$load_end,$kept" >> "$csv"; done
+        echo "round $round, $runtime, attempt $attempt: load $load at start, $load_end at end, kept=$kept" | tee -a "$RESULTS/$stamp.env"
+        [ "$kept" = no ] || break
+        [ "$attempt" != "$LOAD_RETRIES" ] || { echo "run.sh: $runtime, round $round: load above $LOAD_MAX in $LOAD_RETRIES attempts" >&2; exit 1; }
+      done
     done
 done
 
@@ -349,7 +377,8 @@ echo "medians of $ROUNDS rounds ($csv)"
 python3 - "$csv" "$WORKERS" <<'PY'
 import csv, statistics, sys
 workers = int(sys.argv[2])
-rows = list(csv.DictReader(open(sys.argv[1])))
+# server runs the load limit threw out stay in the CSV (kept=no) but not in the tables
+rows = [r for r in csv.DictReader(open(sys.argv[1])) if r.get("kept", "yes") != "no"]
 cells = {}
 for r in rows:
     cells.setdefault((r["route"], r["runtime"]), []).append(r)
@@ -378,15 +407,15 @@ if pairs:
             if ratios:
                 print(f"| `{route}` | {a} ÷ {b} | {', '.join(f'{x:.2f}×' for x in ratios)} | {statistics.median(ratios):.2f}× |")
 
-# the load average of the machine when each server started, round by round
+# the load average of the machine when each server started and after it stopped, round by round
 print()
-print("| Runtime | load average (1 min) when the server started, per round |")
+print("| Runtime | load average (1 min) at start → after stop, per round |")
 print("|---|---|")
 for runtime in runtimes:
     loads = {}
     for r in rows:
         if r["runtime"] == runtime:
-            loads.setdefault(r["round"], r["load1"])
+            loads.setdefault(r["round"], f'{r["load1"]} → {r["load1_end"]}' if r.get("load1_end") else r["load1"])
     print(f"| {runtime} | {', '.join(loads.values())} |")
 PY
 
