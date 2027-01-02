@@ -8,6 +8,7 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Routing\Attribute\Route;
+use Symfony\Component\Runtime\RunnerInterface;
 
 /**
  * The controller benchmarks/run.sh serves with every runtime it compares: the
@@ -43,7 +44,20 @@ final class BenchController
             'memory_limit' => \ini_get('memory_limit'),
             'realpath_cache_size' => \ini_get('realpath_cache_size'),
             'extensions' => \count(get_loaded_extensions()),
+            // the symfony/runtime runner serving this worker, or none under PHP-FPM
+            'runner' => self::runner(),
         ]);
+    }
+
+    private static function runner(): string
+    {
+        foreach (get_declared_classes() as $class) {
+            if (is_subclass_of($class, RunnerInterface::class) && !str_ends_with($class, '\\HttpKernelRunner') && !str_ends_with($class, '\\ResponseRunner')) {
+                return substr($class, strrpos($class, '\\') + 1);
+            }
+        }
+
+        return 'none';
     }
 
     /** Plain JSON, the floor of what a Symfony route costs. */
